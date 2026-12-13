@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import exampleConfig from '../store.config.example.mjs';
-import { listRoutes } from '../src/worker.mjs';
+import { listRoutes, routePatterns } from '../src/worker.mjs';
 import { VERSION } from '../src/version.mjs';
 import { makeWorker, SITE } from './helpers.mjs';
 
@@ -11,6 +12,36 @@ test('the served routes follow the config', () => {
   assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/ucp', '/.well-known/agent-card.json', '/.well-known/mcp.json', '/mcp', '/mcp/']);
   const bare = { siteUrl: SITE, brand: 'Bare', currency: { code: 'EUR', minorUnit: 2 } };
   assert.deepEqual(listRoutes(bare), ['/.well-known/agent-card.json', '/.well-known/mcp.json', '/mcp', '/mcp/']);
+});
+
+test('route patterns end with a wildcard so query strings still match', () => {
+  const patterns = routePatterns(exampleConfig);
+  assert.deepEqual(patterns, [
+    'shop.example.com/llms.txt*',
+    'shop.example.com/llms-full.txt*',
+    'shop.example.com/.well-known/security.txt*',
+    'shop.example.com/.well-known/ucp*',
+    'shop.example.com/.well-known/agent-card.json*',
+    'shop.example.com/.well-known/mcp.json*',
+    'shop.example.com/mcp*',
+  ]);
+  assert.equal(routePatterns(exampleConfig, 'www.example.org')[0], 'www.example.org/llms.txt*');
+  const inExample = [...readFileSync(new URL('../wrangler.example.toml', import.meta.url), 'utf8').matchAll(/pattern = "([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(inExample, patterns, 'wrangler.example.toml stays in sync');
+});
+
+test('requests with a query string are served; other paths sharing a prefix pass through', async () => {
+  const { worker, store } = makeWorker();
+  const doc = await get(worker, '/llms.txt?utm_source=chatgpt.com');
+  assert.equal(doc.status, 200);
+  assert.match(await doc.text(), /^# Example Living/);
+  const discovery = await get(worker, '/mcp/?ref=x');
+  assert.equal((await discovery.json()).name, 'example-living-catalog-mcp');
+  const rpc = await worker.fetch(new Request(`${SITE}/mcp?client=test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' }), {}, {});
+  assert.deepEqual((await rpc.json()).result, {});
+  assert.equal(await (await get(worker, '/llms.txt.bak')).text(), 'origin:/llms.txt.bak');
+  assert.equal(await (await get(worker, '/mcpanel/')).text(), 'origin:/mcpanel/');
+  assert.equal(store.calls.length, 2);
 });
 
 test('llms.txt documents are rendered from the config', async () => {

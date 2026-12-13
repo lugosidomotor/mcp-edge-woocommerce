@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.0.1] – 2026-12-13
+
+### Fixed
+
+- **URLs with a query string missed the Worker.** Cloudflare matches route patterns against the whole URL,
+  query string included, so an exact pattern such as `shop.example.com/llms.txt` did not match
+  `/llms.txt?utm_source=x`; the request fell through to the origin (usually a 404). Every route pattern
+  now ends with `*`, and `/mcp*` replaces the separate `/mcp` and `/mcp/` routes. `npm run routes` and
+  `wrangler.example.toml` print the new patterns; existing deployments should replace their routes.
+
 ## [3.0.0] – 2026-12-13
 
 First release as a reusable project. It succeeds a single-file Worker (2.0.0) that was written for one
