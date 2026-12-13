@@ -11,7 +11,7 @@ const get = async (worker, path, init) => worker.fetch(new Request(`${SITE}${pat
 
 test('the served routes follow the config', () => {
   assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/mcp.json', '/mcp', '/mcp/']);
-  const bare = { siteUrl: SITE, brand: 'Bare', currency: { code: 'EUR', minorUnit: 2 } };
+  const bare = { siteUrl: SITE, brand: 'Bare', currency: { code: 'EUR', minorUnit: 2 }, catalog: { source: 'live' } };
   assert.deepEqual(listRoutes(bare), ['/.well-known/mcp.json', '/mcp', '/mcp/']);
   const withCard = { ...exampleConfig, agentCard: { enabled: true } };
   assert.ok(listRoutes(withCard).includes('/.well-known/agent-card.json'));

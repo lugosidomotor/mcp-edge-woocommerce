@@ -44,12 +44,16 @@ export function buildDocuments(cfg, tools) {
     routes.set('/.well-known/security.txt', { body: `${lines.join('\n')}\n`, contentType: TEXT });
   }
 
+  // With the catalog mirror the data is a copy refreshed on a schedule: never call it "live".
+  const mirrored = cfg.catalog.mirror.enabled;
+  const live = mirrored ? '' : 'live ';
+  const freshness = mirrored ? ` (${cfg.catalog.copyNote})` : '';
   const discovery = {
     mcpVersion: MCP_SPEC_VERSION,
     protocolVersions: SUPPORTED_VERSIONS,
     name: cfg.server.name,
     version: VERSION,
-    description: cfg.discovery.description ?? `Read-only Model Context Protocol (MCP) server for searching the live ${cfg.brand} catalog and store information.`,
+    description: cfg.discovery.description ?? `Read-only Model Context Protocol (MCP) server for searching the ${live}${cfg.brand} catalog${freshness} and store information.`,
     transport: { type: 'streamable-http', endpoint: `${site}/mcp`, responses: 'application/json', sessions: false },
     authentication: { type: 'none' },
     capabilities: { tools: true, resources: false, prompts: false },
@@ -62,8 +66,13 @@ export function buildDocuments(cfg, tools) {
   if (ac) {
     const toolNames = tools.map((t) => t.name);
     const defaultSkills = [
-      { id: 'product-search', name: 'Live Catalog Search (MCP)', description: `Search the live ${cfg.brand} catalog by keyword, category, price range and stock via MCP tool 'search_products'.`, tags: ['ecommerce', 'catalog', 'search'] },
-      { id: 'category-browse', name: 'Browse Categories (MCP)', description: "List active categories with live product counts via MCP tool 'list_categories'.", tags: ['categories', 'catalog'] },
+      {
+        id: 'product-search',
+        name: mirrored ? 'Catalog Search (MCP)' : 'Live Catalog Search (MCP)',
+        description: `Search the ${live}${cfg.brand} catalog${freshness} by keyword, category, price range and stock via MCP tool 'search_products'.`,
+        tags: ['ecommerce', 'catalog', 'search'],
+      },
+      { id: 'category-browse', name: 'Browse Categories (MCP)', description: `List active categories with ${live}product counts via MCP tool 'list_categories'.`, tags: ['categories', 'catalog'] },
     ];
     if (toolNames.includes('get_store_info')) {
       defaultSkills.push({ id: 'store-info', name: 'Store Information (MCP)', description: "Retrieve verified store, shipping, payment and returns information via MCP tool 'get_store_info'.", tags: ['store', 'shipping', 'faq'] });
@@ -72,7 +81,7 @@ export function buildDocuments(cfg, tools) {
       name: ac.name ?? `${cfg.brand} Catalog Discovery`,
       description:
         ac.description ??
-        `Read-only discovery card for ${cfg.brand}. Connect via the Model Context Protocol (MCP) endpoint at /mcp to search the live catalog with prices in ${cfg.currency.code} and stock.`,
+        `Read-only discovery card for ${cfg.brand}. Connect via the Model Context Protocol (MCP) endpoint at /mcp to search the ${live}catalog${freshness} with prices in ${cfg.currency.code} and stock.`,
       notice: 'Custom discovery card for an MCP server. This is not an A2A (Agent2Agent) agent and exposes no A2A interface.',
       url: `${site}/mcp`,
       protocol: 'mcp',

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { callTool, makeWorker, mockCaches, mockStore } from './helpers.mjs';
-import exampleConfig from '../store.config.example.mjs';
+import { callTool, makeWorker, mockCaches, mockStore, liveConfig } from './helpers.mjs';
 import { createWorker } from '../src/worker.mjs';
 
 // ---------------------------------------------------------------------------------------------------------
@@ -252,7 +251,7 @@ test('Store API responses are cached at the edge', async () => {
   const store = mockStore();
   const caches = mockCaches();
   const pending = [];
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches });
   const ctx = { waitUntil: (p) => pending.push(p) };
   const call = (args) => worker.fetch(new Request('https://shop.example.com/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_products', arguments: args } }) }), {}, ctx);
   const first = JSON.parse((await (await call({ query: 'sofa' })).json()).result.content[0].text);

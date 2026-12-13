@@ -4,8 +4,10 @@
  *
  *   node scripts/smoke.mjs https://shop.example.com [--missing-id 2147483647]
  *
- * About a dozen light requests: discovery, both MCP protocol eras, one popularity-sorted search (never a
- * price-sorted one – that query can be very slow on some stores), argument validation and error reporting.
+ * About a dozen light requests: discovery, both MCP protocol eras, one search in the default order (never a
+ * price-sorted one against a live-mode server – that Store API query can be very slow on some stores),
+ * argument validation and error reporting. With a catalog copy (sources feed / store-api) it also reports
+ * how old the copy's data is.
  * It changes nothing. Do not run it in a loop against a production shop.
  */
 const args = process.argv.slice(2);
@@ -69,7 +71,11 @@ const discover = await post(
 check(discover.body?.result?.resultType === 'complete', 'server/discover (2026-07-28)', (discover.body?.result?.supportedVersions || []).join(', '));
 
 const search = await tool('search_products', { per_page: 10 });
-check(search.isError === false && search.data?.returned > 0, 'search (popularity, 10 per page)', search.isError ? search.text : `${search.data.returned} returned, ${search.data.total_matches} matches`);
+check(search.isError === false && search.data?.returned > 0, 'search (default order, 10 per page)', search.isError ? search.text : `${search.data.returned} returned, ${search.data.total_matches} matches`);
+if (search.data?.data_as_of) {
+  const hours = (Date.now() - Date.parse(search.data.data_as_of)) / 3600e3;
+  check(Number.isFinite(hours), 'catalog copy (D1)', `data as of ${search.data.data_as_of} (${hours.toFixed(1)} h old)`);
+}
 if (search.data) {
   const bad = search.data.products.filter((p) => !p.purchasable);
   check(bad.length === 0, 'no non-purchasable products', bad.map((p) => `${p.id}:${p.price}`).join(', '));

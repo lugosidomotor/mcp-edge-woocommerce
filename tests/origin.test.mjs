@@ -4,10 +4,9 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import exampleConfig from '../store.config.example.mjs';
 import { cacheTtl, CACHE_NAMESPACE, parseRetryAfter } from '../src/store-api.mjs';
 import { createWorker } from '../src/worker.mjs';
-import { CATALOG, callTool, makeWorker, mockCaches, mockStore, modern, post, product, rpc, SITE } from './helpers.mjs';
+import { CATALOG, callTool, makeWorker, mockCaches, mockStore, modern, post, product, rpc, SITE, liveConfig } from './helpers.mjs';
 
 const call = (worker, name, args, ctx = {}) =>
   worker.fetch(
@@ -30,7 +29,7 @@ test('circuit breaker: 3 retryable failures pause uncached lookups, then one pro
       return undefined; // healthy
     },
   });
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches: null, log: () => {}, now: () => clock });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches: null, log: () => {}, now: () => clock });
   for (let i = 0; i < 3; i++) {
     const r = await call(worker, 'search_products', { page: i + 1 });
     assert.match(r.result.content[0].text, /did not answer within 8 s/);
@@ -56,7 +55,7 @@ test('circuit breaker: 3 retryable failures pause uncached lookups, then one pro
 
 test('circuit breaker ignores answers that say nothing about load (404, malformed)', async () => {
   const store = mockStore({ override: (url) => (url.pathname.endsWith('/products') ? new Response('{"oops":1}') : undefined) });
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches: null, log: () => {} });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches: null, log: () => {} });
   for (let i = 0; i < 4; i++) {
     await call(worker, 'search_products', { page: i + 1 });
     await call(worker, 'get_product_details', { id: 999 });
@@ -69,7 +68,7 @@ test('cache hits are still served while the circuit is open', async () => {
   const caches = mockCaches();
   const pending = [];
   const store = mockStore({ override: () => (fail ? new Response('down', { status: 502 }) : undefined) });
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches, log: () => {} });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches, log: () => {} });
   const ctx = { waitUntil: (p) => pending.push(p) };
   await call(worker, 'search_products', { query: 'sofa' }, ctx);
   await Promise.all(pending);
@@ -87,7 +86,7 @@ test('a bad answer is rejected before caching – it is never stored', async () 
   const pending = [];
   const broken = [product(1, 'Odd', 100, { prices: { price: '100', currency_minor_unit: 999, currency_code: 'EUR' } })];
   const store = mockStore({ products: broken });
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches, log: () => {} });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches, log: () => {} });
   const r = await call(worker, 'search_products', {}, { waitUntil: (p) => pending.push(p) });
   await Promise.all(pending);
   assert.equal(r.result.isError, true);
@@ -111,7 +110,7 @@ test('the cache stores the normalized result and a hit needs no upstream call', 
   const pending = [];
   const store = mockStore();
   const logs = [];
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches, log: (l) => logs.push(JSON.parse(l)) });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches, log: (l) => logs.push(JSON.parse(l)) });
   const ctx = { waitUntil: (p) => pending.push(p) };
   const first = await call(worker, 'search_products', { query: 'oak' }, ctx);
   await Promise.all(pending);

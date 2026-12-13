@@ -139,6 +139,18 @@ export function cacheTtl(resp, ttlSeconds) {
   return Math.max(0, Math.min(ttlSeconds, remaining));
 }
 
+/**
+ * The Store API URL for a path such as "/products?per_page=10". With restRoute the same WordPress REST route
+ * is reached as "/?rest_route=/wc/store/v1/…" instead of "/wp-json/wc/store/v1/…".
+ */
+export function storeApiUrl(siteUrl, restRoute, pathAndQuery) {
+  if (!restRoute) {
+    return `${siteUrl}/wp-json/wc/store/v1${pathAndQuery}`;
+  }
+  const [path, query] = pathAndQuery.split('?');
+  return `${siteUrl}/?rest_route=/wc/store/v1${path}${query ? `&${query}` : ''}`;
+}
+
 export function createStoreApi({
   siteUrl,
   userAgent,
@@ -154,14 +166,7 @@ export function createStoreApi({
   const cache = cachesImpl?.default ?? null;
   const breaker = { failures: 0, openUntil: 0, probing: false };
 
-  // "?rest_route=" reaches the same WordPress REST route without the /wp-json/ prefix.
-  const upstreamUrl = (pathAndQuery) => {
-    if (!restRoute) {
-      return `${siteUrl}/wp-json/wc/store/v1${pathAndQuery}`;
-    }
-    const [path, query] = pathAndQuery.split('?');
-    return `${siteUrl}/?rest_route=/wc/store/v1${path}${query ? `&${query}` : ''}`;
-  };
+  const upstreamUrl = (pathAndQuery) => storeApiUrl(siteUrl, restRoute, pathAndQuery);
   const cacheKey = (pathAndQuery) => new Request(`${siteUrl}/__mcp-edge-cache/${CACHE_NAMESPACE}/wc-store-v1${pathAndQuery}`, { method: 'GET' });
 
   async function fromCache(key) {
@@ -307,7 +312,7 @@ export function createStoreApi({
   return { get, upstreamUrl, breaker };
 }
 
-function numberHeader(resp, name) {
+export function numberHeader(resp, name) {
   const value = resp.headers.get(name);
   return value !== null && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null;
 }

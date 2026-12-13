@@ -4,11 +4,16 @@
  *
  * The Worker should only be bound to the routes it serves (see `listRoutes`). Anything else that
  * reaches it is passed through to the origin unchanged.
+ *
+ * With `catalog.mirror.enabled`, the tools read a D1 copy of the catalog and the `scheduled` handler (a
+ * cron trigger, see `npm run routes`) keeps it in sync with the store.
  */
 import { normalizeConfig } from './config.mjs';
 import { buildDocuments } from './documents.mjs';
 import { createMcpHandler } from './mcp.mjs';
+import { createMirror } from './mirror.mjs';
 import { createStoreApi } from './store-api.mjs';
+import { syncCatalog } from './sync.mjs';
 import { buildTools } from './tools.mjs';
 
 const MCP_PATHS = ['/mcp', '/mcp/'];
@@ -79,30 +84,59 @@ function assemble(rawConfig, deps = {}) {
     ...(deps.breakerThreshold ? { breakerThreshold: deps.breakerThreshold } : {}),
     ...(deps.breakerCooldownMs ? { breakerCooldownMs: deps.breakerCooldownMs } : {}),
   });
-  const tools = buildTools(cfg, api);
+  const mirror = cfg.catalog.mirror.enabled ? createMirror(cfg, deps.now ? { now: deps.now } : {}) : null;
+  const tools = buildTools(cfg, api, mirror);
   const docs = buildDocuments(cfg, tools);
-  const log = makeLogger(cfg, deps.log ?? ((line) => console.log(line)));
-  return { cfg, fetchImpl, tools, docs, mcp: createMcpHandler(cfg, tools, log) };
+  const sink = deps.log ?? ((line) => console.log(line));
+  const log = makeLogger(cfg, sink);
+  return { cfg, fetchImpl, tools, docs, sink, mcp: createMcpHandler(cfg, tools, log) };
+}
+
+/** What a tool sees of the request: waitUntil for cache writes, env for the D1 binding. */
+function runtime(env, ctx) {
+  return {
+    env: env ?? {},
+    waitUntil: (promise) => {
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(promise);
+      }
+    },
+  };
 }
 
 /**
  * @param {object} config  the store config (see store.config.example.mjs)
- * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes, log, now, breakerThreshold, breakerCooldownMs }
- * @returns {{fetch(request: Request, env: object, ctx: ExecutionContext): Promise<Response>}}
+ * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes, log, now, breakerThreshold,
+ *                         breakerCooldownMs, sync: { pauseMs, timeoutMs, maxBytes, deadlineMs } }
+ * @returns {{fetch(request: Request, env: object, ctx: ExecutionContext): Promise<Response>,
+ *            scheduled(controller: ScheduledController, env: object, ctx: ExecutionContext): Promise<object|undefined>}}
  */
 export function createWorker(config, deps = {}) {
-  const { fetchImpl, docs, mcp } = assemble(config, deps);
+  const { cfg, fetchImpl, docs, mcp, sink } = assemble(config, deps);
   return {
-    async fetch(request, _env, ctx) {
+    async fetch(request, env, ctx) {
       const { pathname } = new URL(request.url);
       if (MCP_PATHS.includes(pathname)) {
-        return mcp(request, ctx);
+        return mcp(request, runtime(env, ctx));
       }
       const doc = docs.routes.get(pathname);
       if (doc) {
         return serveStatic(request, doc.body, doc.contentType);
       }
       return fetchImpl(request);
+    },
+
+    /** Cron trigger: refreshes the catalog mirror. One JSON log line per run. */
+    async scheduled(_controller, env, _ctx) {
+      if (!cfg.catalog.mirror.enabled) {
+        return undefined;
+      }
+      const db = env?.[cfg.catalog.mirror.binding];
+      const result = db
+        ? await syncCatalog({ cfg, db, env, fetch: fetchImpl, ...(deps.now ? { now: deps.now } : {}), ...(deps.sync ?? {}) })
+        : { ok: false, error: `D1 binding "${cfg.catalog.mirror.binding}" is missing` };
+      sink(JSON.stringify({ mcp_edge: 1, event: 'catalog_sync', ...result }));
+      return result;
     },
   };
 }
