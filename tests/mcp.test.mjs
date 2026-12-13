@@ -32,7 +32,7 @@ test('tools/list adds annotations from 2025-03-26 and title/outputSchema from 20
   assert.deepEqual(Object.keys(recent[0]), ['name', 'title', 'description', 'inputSchema', 'outputSchema', 'annotations']);
   assert.deepEqual(recent.map((t) => t.name), ['search_products', 'get_product_details', 'list_categories', 'get_store_info']);
   assert.ok(recent.every((t) => t.annotations.readOnlyHint === true && t.outputSchema.type === 'object'));
-  assert.equal(recent[0].inputSchema.properties.per_page.maximum, 20);
+  assert.equal(recent[0].inputSchema.properties.per_page.maximum, 10);
   assert.match(recent[0].inputSchema.properties.query.description, /in English or German or model name \(e\.g\. 'sofa', 'oak table', 'Nordic'\)/);
   assert.deepEqual(recent[3].inputSchema.properties.topic.enum, ['all', 'showroom', 'shipping', 'payment', 'returns']);
 });
@@ -91,7 +91,7 @@ test('MCP-Protocol-Version: unsupported values are refused with the supported li
   assert.deepEqual(r.body.error.data, { supported: SUPPORTED_VERSIONS, requested: '2023-01-01' });
 });
 
-test('batches: accepted for 2025-03-26 (capped), refused from 2025-06-18', async () => {
+test('batches: accepted for 2025-03-26 (one tool call each), refused from 2025-06-18', async () => {
   const { worker, store } = makeWorker();
   const batch = [
     { jsonrpc: '2.0', id: 1, method: 'ping' },
@@ -111,8 +111,8 @@ test('batches: accepted for 2025-03-26 (capped), refused from 2025-06-18', async
   const calls = Array.from({ length: 7 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'search_products', arguments: { page: i + 1 } } }));
   const before = store.storeCalls().length;
   const capped = await post(worker, calls);
-  assert.equal(capped.body.filter((x) => x.error?.code === ERR.LIMIT).length, 2, 'at most 5 tool calls per batch');
-  assert.equal(store.storeCalls().length - before, 5);
+  assert.equal(capped.body.filter((x) => x.error?.code === ERR.LIMIT).length, 6, 'at most 1 tool call per batch');
+  assert.equal(store.storeCalls().length - before, 1);
 
   assert.equal((await post(worker, Array.from({ length: 11 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'ping' })))).status, 400);
   assert.equal((await post(worker, [])).status, 400);
@@ -240,7 +240,7 @@ test('every tool call writes one log line; search texts only with logQueries', a
   assert.equal(quiet.logs.length, 2);
   assert.deepEqual(
     { ...quiet.logs[0], ms: 0 },
-    { mcp_edge: 1, event: 'tool_call', tool: 'search_products', outcome: 'ok', ms: 0, protocol: '2025-03-26', returned: 1, filters: ['in_stock_only'] },
+    { mcp_edge: 1, event: 'tool_call', tool: 'search_products', outcome: 'ok', ms: 0, protocol: '2025-03-26', cache: 'MISS', upstream_ms: quiet.logs[0].upstream_ms, returned: 1, filters: ['in_stock_only'] },
   );
   assert.equal(quiet.logs[1].outcome, 'invalid_arguments');
   const verbose = makeWorker({ analytics: { logQueries: true } });

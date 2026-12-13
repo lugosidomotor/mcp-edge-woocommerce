@@ -39,11 +39,12 @@ export default {
     excludeCategoryIds: [15],
     // Leave out products that cannot be bought online (price 0, catalogue-only). Default: true.
     hideUnpurchasable: true,
-    // Sort fields offered to agents. Drop 'price' if price-sorted queries are slow on your store: every
-    // uncached search then runs that query on the origin. Default: all four.
-    orderby: ['popularity', 'date', 'title', 'price'],
-    // Call the Store API as "/?rest_route=/wc/store/v1/…" instead of "/wp-json/wc/store/v1/…", so edge
-    // rate limits on /wp-json/wc/store/ do not count the Worker's own requests. Default: false.
+    // Sort fields offered to agents. Default: popularity, date, title. Add 'price' only after measuring an
+    // uncached price-sorted Store API query on your store (off-peak, one request): on some stores it runs for
+    // a minute or more, and aborting it at the edge does not stop it at the origin.
+    orderby: ['popularity', 'date', 'title'],
+    // Call the Store API as "/?rest_route=/wc/store/v1/…" instead of "/wp-json/wc/store/v1/…". Only needed if
+    // you observe the Worker's own requests being counted by an edge rate limit on /wp-json/wc/store/.
     restRoute: false,
   },
 

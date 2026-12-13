@@ -9,7 +9,7 @@ import { createWorker } from '../src/worker.mjs';
 // ---------------------------------------------------------------------------------------------------------
 
 test('search leaves out non-purchasable products, upstream and in the response', async () => {
-  const { worker, store } = makeWorker();
+  const { worker, store } = makeWorker({ catalog: { orderby: ['popularity', 'date', 'title', 'price'] } });
   const r = await callTool(worker, 'search_products', { orderby: 'price', order: 'asc' });
   assert.equal(r.isError, false);
   const sent = store.storeCalls()[0].url.searchParams;
@@ -31,7 +31,7 @@ test('a user min_price is converted to minor units and never drops below 1', asy
 });
 
 test('hideUnpurchasable: false keeps them, flagged as purchasable: false', async () => {
-  const { worker, store } = makeWorker({ catalog: { hideUnpurchasable: false } });
+  const { worker, store } = makeWorker({ catalog: { hideUnpurchasable: false, orderby: ['popularity', 'date', 'title', 'price'] } });
   const r = await callTool(worker, 'search_products', { orderby: 'price', order: 'asc' });
   assert.equal(store.storeCalls()[0].url.searchParams.get('min_price'), null);
   assert.equal(r.data.products[0].purchasable, false);
@@ -53,10 +53,11 @@ test('product details carry the purchasable flag', async () => {
 test('out-of-range and malformed arguments are rejected with a clear message, without an upstream call', async () => {
   const { worker, store } = makeWorker();
   const cases = [
-    [{ per_page: 999 }, /per_page must be between 1 and 20 \(got 999\)/],
+    [{ per_page: 999 }, /per_page must be between 1 and 10 \(got 999\)/],
     [{ per_page: 'abc' }, /per_page must be an integer/],
     [{ page: 0 }, /page must be between 1 and 250/],
-    [{ orderby: 'random' }, /orderby must be one of: popularity, date, title, price/],
+    [{ orderby: 'random' }, /orderby must be one of: popularity, date, title \(got/],
+    [{ orderby: 'price' }, /orderby must be one of: popularity, date, title \(got "price"\)/],
     [{ max_price: 1e308 }, /max_price must be between 0 and 1000000000/],
     [{ in_stock_only: 'yes' }, /in_stock_only must be true or false/],
     [{ min_price: -5 }, /min_price must be between 0 and 1000000000 \(got -5\)/],
@@ -76,7 +77,7 @@ test('out-of-range and malformed arguments are rejected with a clear message, wi
 test('every problem is listed at once, and lenient forms are accepted', async () => {
   const { worker } = makeWorker();
   const many = await callTool(worker, 'search_products', { per_page: 50, page: -1 });
-  assert.match(many.text, /per_page must be between 1 and 20.*page must be between 1 and 250/);
+  assert.match(many.text, /per_page must be between 1 and 10.*page must be between 1 and 250/);
   const lenient = await callTool(worker, 'search_products', { per_page: '5', in_stock_only: 'true', category: 20, query: null });
   assert.equal(lenient.isError, false, lenient.text);
   assert.equal(lenient.data.per_page, 5);

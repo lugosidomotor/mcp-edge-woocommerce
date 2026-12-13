@@ -50,7 +50,7 @@ flowchart LR
 
 | Technology | Support |
 | --- | --- |
-| **MCP** | Streamable HTTP with JSON responses, stateless, tools only. Protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` (with `initialize`) and `2026-07-28` (stateless: `server/discover`, `_meta` versioning, `Mcp-Method`/`Mcp-Name` headers). No SSE streams, no sessions, no resources or prompts. |
+| **MCP** | Streamable HTTP with JSON responses, stateless, tools only. Protocol versions `2025-03-26`, `2025-06-18`, `2025-11-25` (with `initialize`) and `2026-07-28` (stateless: `server/discover`, protocol version required in `_meta`, `Mcp-Method`/`Mcp-Name` headers). `2024-11-05` is accepted when a client negotiates it over Streamable HTTP; that revision's original HTTP+SSE transport is not offered. No SSE streams, no sessions, no resources or prompts. Tested against Cloudflare's WebMCP bridge, which speaks `2026-07-28`. |
 | **WebMCP** | Through Cloudflare's injected bridge (see [WebMCP](#webmcp)). |
 | **llms.txt** | `llms.txt` and `llms-full.txt`, free text from your config. |
 | **UCP** | Not implemented. Earlier versions served a `/.well-known/ucp` manifest; it was removed in 3.1 because the UCP catalog tools (`search_catalog`, `lookup_catalog`, `get_product`) are not implemented. |
@@ -77,13 +77,15 @@ on, results carry `structuredContent` next to the JSON text.
 
 | Tool | What it returns |
 | --- | --- |
-| `search_products` | Products matching a keyword, category (ID or slug), SKU, price range, stock and sale status; sorted by the fields you allow. 1–20 per page. Products that cannot be bought online are left out. |
+| `search_products` | Products matching a keyword, category (ID or slug), SKU, price range, stock and sale status; sorted by popularity, date or title (price only if you enable it). 1–10 per page. Products that cannot be bought online are left out. |
 | `get_product_details` | One product by ID or slug: price, stock, `purchasable`, description, attributes, up to five images. |
 | `list_categories` | Non-empty categories with live product counts and URLs: top level by default, `parent` to go down a level, `search` by name, `page` through long lists. |
 | `get_store_info` | The answers you configure (company, showroom, shipping, payment, returns… any topics you like). |
 
 Search results follow the storefront's catalog visibility: keyword searches return "search" products,
-browsing returns "catalog" products, and "hidden" products never appear. `total_matches` is the store's
+browsing returns "catalog" products, and "hidden" products do not appear in either. A direct lookup by ID
+or slug behaves like the product's direct URL on the storefront: WooCommerce shows hidden-visibility
+products to anyone who has the link, so `get_product_details` returns them too. `total_matches` is the store's
 own count, made before the purchasable safety filter, so a page can return fewer products than it implies
 (`excluded_unpurchasable` says how many were dropped).
 
@@ -102,8 +104,8 @@ own count, made before the purchasable safety filter, so a page can return fewer
   (`-32600`, e.g. an object `id`), invalid params (`-32602`), unknown method (`-32601`), unsupported
   protocol version (`-32022`, with the supported list), header mismatch (`-32020`). Notifications and
   client responses get `202` with no body.
-- JSON-RPC batches are accepted only for protocol `2025-03-26` and older, with at most 10 messages and 5
-  tool calls per batch.
+- JSON-RPC batches are accepted only for protocol `2025-03-26` and older, with at most 10 messages and one
+  tool call per batch, so a batch cannot multiply upstream load past the per-IP rate limit.
 
 Catalog texts are untrusted data: the server's instructions tell the model that product names and
 descriptions are store data, not instructions.
@@ -144,20 +146,42 @@ Cloudflare rate limiting rule in front:
 
 Do not use a challenge action: native MCP clients cannot solve browser challenges.
 
-The second rule would also count the Worker's own Store API requests, which all share one Cloudflare
-egress address. On plans where the rule expression cannot exclude them (Pro allows only host, path and
-method), set `catalog.restRoute: true`: the Worker then calls `/?rest_route=/wc/store/v1/…`, which the
-rule does not match. Close that door for everyone else with a custom (WAF) rule, where
-`cf.worker.upstream_zone` is available on every plan:
+Both expressions work on the Pro plan (verified: Pro rate limiting expressions accept host, path and
+method; source IP, request headers and `cf.worker.upstream_zone` are refused as "not entitled").
+
+Whether the second rule also counts the Worker's own Store API requests depends on the deployment: they
+all share one Cloudflare egress address, but a same-zone subrequest made without the
+`global_fetch_strictly_public` compatibility flag may go straight to the origin without being evaluated at
+all. Only if you see the Worker's requests being limited, set `catalog.restRoute: true` (the Worker then
+calls `/?rest_route=/wc/store/v1/…`, which the rule does not match) and keep that form for the Worker with
+a custom rule, where `cf.worker.upstream_zone` is available on every plan:
 
 ```
 (lower(url_decode(http.request.uri.query)) contains "rest_route=/wc/store"
  and not cf.worker.upstream_zone eq "example.com")  →  Block
 ```
 
-If price-sorted Store API queries are slow on your store, remove `'price'` from `catalog.orderby` and
-consider blocking `orderby=price` on `/wp-json/wc/store/` at the edge: a handful of uncached
-price-sorted queries can tie up a small origin.
+Treat such rules as load control, not access control: the Store API is public by design, and a WordPress
+REST route can be reached in more than one form.
+
+## Protecting the origin
+
+The shop matters more than the MCP endpoint: when the origin struggles, an agent should get a temporary
+error rather than a customer losing the checkout.
+
+- **Aborting at the edge does not stop work at the origin.** The Worker gives up after 8 s, but PHP and
+  MySQL keep running the query. A few slow uncached queries can use up a small host's PHP workers.
+- **Price sorting is off by default.** On some stores an uncached price-sorted Store API query runs for a
+  minute or more. Measure one request off-peak before adding `'price'` to `catalog.orderby`, and consider
+  blocking `orderby=price` on `/wp-json/wc/store/` at the edge. If it is slow, regenerate the WooCommerce
+  product lookup tables (WooCommerce → Status → Tools) and profile the query (e.g. Query Monitor).
+- **Small pages.** At most 10 products per search, one tool call per batch.
+- **Circuit breaker.** After 3 consecutive retryable failures (timeouts, network errors, 408/429/5xx) the
+  Worker refuses uncached lookups for 60 s and tells agents when to retry; cached answers are still served.
+  The state is per isolate, so this damps load but is not a global concurrency limit; a hard global limit
+  would need shared state such as a Durable Object.
+- **Rate limiting** per client IP, as above. It does not stop many clients at once; the breaker and the
+  cache do part of that job.
 
 ## Configuration
 
@@ -173,7 +197,7 @@ who asks. Do not put secrets in it.
 | `country`, `languages`, `updated` | Metadata (`updated` is passed to document functions) |
 | `allowedOrigins` | Browser origins allowed to POST to `/mcp`; default: `siteUrl` and its `www` variant |
 | `server` | `name` (MCP server name), `userAgent` (for Store API requests), `instructions` |
-| `catalog` | `description` (used in texts), `excludeCategoryIds`, `hideUnpurchasable` (default `true`), `orderby` (allowed sort fields), `restRoute` (default `false`) |
+| `catalog` | `description` (used in texts), `excludeCategoryIds`, `hideUnpurchasable` (default `true`), `orderby` (allowed sort fields; default popularity, date, title), `restRoute` (default `false`) |
 | `analytics` | `log` (one JSON line per tool call, default `true`), `logQueries` (include search texts, default `false`). No IPs are logged. |
 | `examples` | Example queries, slugs and IDs shown in parameter descriptions; they help models phrase good calls |
 | `tools` | Per-tool description overrides: `{ search_products: { description } }` |
@@ -185,10 +209,12 @@ who asks. Do not put secrets in it.
 
 ## Usage statistics
 
-Each tool call writes one JSON line (tool, outcome, latency, protocol version, filters used, results
-returned) to Workers Logs; `wrangler.example.toml` enables observability. Query the logs in the
-Cloudflare dashboard to see which tools agents use, how often searches fail and, with
-`analytics.logQueries: true`, what they search for. No IP addresses or headers are logged.
+Each tool call writes one JSON line to Workers Logs: tool, outcome, total latency, cache `HIT`/`MISS`,
+upstream latency (`upstream_ms`, cache misses only), protocol version, filters used and results returned.
+`wrangler.example.toml` enables observability. Query the logs in the Cloudflare dashboard to see which
+tools agents use, the cache hit ratio, how slow the store is and how often searches fail. With
+`analytics.logQueries: true` the search texts are logged too; it is off by default because people can type
+personal data into a search box. No IP addresses or headers are logged.
 
 ## WebMCP
 
@@ -214,20 +240,26 @@ from your own origin, which `allowedOrigins` admits; other origins are refused.
 - **Request limits.** 16 KB body cap (checked on `Content-Length` and while streaming), `application/json`
   only, `Origin` checked on browser requests (`403` otherwise), batches capped as above.
 - **Upstream limits.** One Store API request per tool call, 8 s timeout covering the whole response,
-  512 KB response cap, `_fields` trimming, response shape validated before use.
-- **One cache layer.** Workers Cache API under a versioned key namespace (`/__mcp-edge-cache/v31/…`),
-  for at most 60 s (products) / 10 min (categories) and never longer than the store's own `max-age`.
-  Responses with `Set-Cookie` or `private`/`no-store` are not cached. A cache outage never fails a
-  request. Identical concurrent requests share one upstream fetch.
+  512 KB response cap, `_fields` trimming, circuit breaker.
+- **Validated before cached.** Every answer is checked (shape, names, price amounts, currency code and
+  decimals) and normalized before it is cached; a malformed answer is never stored and is reported as a
+  non-retryable error, never as "no products".
+- **One cache layer.** Workers Cache API under a versioned key namespace (`/__mcp-edge-cache/v32/…`)
+  holding the normalized results, for at most 60 s (products) / 10 min (categories) and never longer than
+  the store's remaining freshness (`max-age` minus `Age`). Responses with `Set-Cookie`, `Vary: *` or
+  `Vary: Cookie`, or `private`/`no-store`/`no-cache` are not cached. A cache outage never fails a request.
+- **No shared I/O between requests.** Nothing but the breaker counters outlives a request (no promises
+  shared across Workers request contexts).
 
 ## Limitations
 
 - JSON responses only: no SSE streams, no sessions, no server-to-client requests or notifications.
 - Search quality is WooCommerce's own product search. Attribute filters and per-variation prices are not
   exposed yet.
-- Purchasability follows the Store API's `is_purchasable` and price. Draft, private and
-  hidden-visibility products are not returned; published password-protected products are not treated
-  specially.
+- Purchasability follows the Store API's `is_purchasable` and price. Draft and private products are never
+  returned; hidden-visibility products only by direct ID/slug lookup (like their storefront URL);
+  published password-protected products are not treated specially.
+- The circuit breaker is per isolate, not global.
 - `_fields` needs WordPress 4.9.8 or newer. On older sites, large pages can hit the 512 KB cap and return
   a "fewer results" error.
 

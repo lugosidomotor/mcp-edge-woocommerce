@@ -18,8 +18,8 @@ test('searches use "search" visibility, browsing uses "catalog" – hidden produ
   assert.equal(browse, 'catalog');
 });
 
-test('sort fields come from the config; price sorting can be switched off', async () => {
-  const { worker, store } = makeWorker({ catalog: { orderby: ['popularity', 'date', 'title'] } });
+test('price sorting is off unless configured', async () => {
+  const { worker, store } = makeWorker();
   const list = await worker.fetch(new Request(`${SITE}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }), {}, {});
   const schema = (await list.json()).result.tools[0].inputSchema.properties.orderby;
   assert.deepEqual(schema.enum, ['popularity', 'date', 'title']);
@@ -145,25 +145,9 @@ test('a failing cache never fails the request', async () => {
   assert.equal((await res.json()).result.isError, false);
 });
 
-test('identical concurrent requests share one upstream fetch', async () => {
-  let release;
-  const gate = new Promise((resolve) => (release = resolve));
+test('requests never share upstream I/O: concurrent identical misses fetch separately', async () => {
   let fetches = 0;
-  const api = createStoreApi({
-    siteUrl: SITE,
-    userAgent: 't',
-    fetch: async () => {
-      fetches++;
-      await gate;
-      return new Response('[{"id":1}]', { headers: { 'X-WP-Total': '1' } });
-    },
-  });
-  const a = api.get('/products?x=1', 60, null);
-  const b = api.get('/products?x=1', 60, null);
-  release();
-  const [ra, rb] = await Promise.all([a, b]);
-  assert.equal(fetches, 1);
-  assert.deepEqual(ra.data, rb.data);
-  await api.get('/products?x=1', 60, null);
-  assert.equal(fetches, 2, 'no cache configured: a later request fetches again');
+  const api = createStoreApi({ siteUrl: SITE, userAgent: 't', fetch: async () => (fetches++, new Response('[{"id":1}]')) });
+  await Promise.all([api.get('/products?x=1', 60, null), api.get('/products?x=1', 60, null)]);
+  assert.equal(fetches, 2, 'no cross-request promise sharing (unsafe across Workers request contexts)');
 });

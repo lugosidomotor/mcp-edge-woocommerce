@@ -1,5 +1,44 @@
 # Changelog
 
+## [3.2.0] – 2026-12-13
+
+Origin protection first: the shop matters more than the MCP endpoint. Follows a second external review.
+
+### Added
+
+- **Circuit breaker** (per isolate): after 3 consecutive retryable failures (timeouts, network errors,
+  408/429/5xx) uncached lookups are refused for 60 s with a "retry in N s" answer; cached answers are still
+  served; the first request after the pause probes the origin and one more failure reopens the circuit.
+- Usage log lines carry `cache` (`HIT`/`MISS`) and `upstream_ms`.
+- README section "Protecting the origin".
+
+### Changed
+
+- **Price sorting is opt-in**: `catalog.orderby` defaults to popularity, date and title.
+- `search_products` returns at most **10** products per page (was 20); a batch may contain at most **one**
+  tool call (was 5).
+- **Answers are validated and normalized before they are cached**, and the cache holds the normalized
+  result (namespace `v32`): product names, price amounts, currency code and `currency_minor_unit` (0–4) are
+  checked; a malformed answer is never stored.
+- 2026-07-28 requests must carry `params._meta["io.modelcontextprotocol/protocolVersion"]`
+  (`clientCapabilities` is not enforced: no capability is required).
+- Cache freshness: `Age` is subtracted from `max-age`, `s-maxage` wins, quoted values are read, and
+  `Vary: *` / `Vary: Cookie` answers are not cached.
+- `Retry-After` HTTP dates are converted to seconds.
+- README: Pro-plan rate limiting expressions (host/path/method, verified), `restRoute` only when the
+  Worker's requests are actually counted, hidden-visibility products on direct lookups, `2024-11-05` over
+  Streamable HTTP only.
+
+### Removed
+
+- The in-isolate "singleflight" request sharing: sharing one request's pending I/O with another is unsafe
+  across Workers request contexts, and the benefit was negligible.
+
+### Fixed
+
+- An out-of-range `currency_minor_unit` (e.g. 999) caused "Internal error" and the bad answer could stay in
+  the cache; it is now a non-retryable "unexpected response" and is not cached.
+
 ## [3.1.0] – 2026-12-13
 
 Protocol compliance, honest discovery documents and hardening, after an external review and a production

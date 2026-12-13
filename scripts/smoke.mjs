@@ -68,15 +68,15 @@ const discover = await post(
 );
 check(discover.body?.result?.resultType === 'complete', 'server/discover (2026-07-28)', (discover.body?.result?.supportedVersions || []).join(', '));
 
-const search = await tool('search_products', { per_page: 20 });
-check(search.isError === false && search.data?.returned > 0, 'search (popularity, 20 per page)', search.isError ? search.text : `${search.data.returned} returned, ${search.data.total_matches} matches`);
+const search = await tool('search_products', { per_page: 10 });
+check(search.isError === false && search.data?.returned > 0, 'search (popularity, 10 per page)', search.isError ? search.text : `${search.data.returned} returned, ${search.data.total_matches} matches`);
 if (search.data) {
   const bad = search.data.products.filter((p) => !p.purchasable);
   check(bad.length === 0, 'no non-purchasable products', bad.map((p) => `${p.id}:${p.price}`).join(', '));
 }
 
 const tooMany = await tool('search_products', { per_page: 999 });
-check(tooMany.isError === true && /per_page must be between 1 and 20/.test(tooMany.text) && !/Please retry/.test(tooMany.text), 'per_page 999 → validation error', tooMany.text);
+check(tooMany.isError === true && /per_page must be between 1 and 10/.test(tooMany.text) && !/Please retry/.test(tooMany.text), 'per_page 999 → validation error', tooMany.text);
 const noArgs = await tool('get_product_details', {});
 check(noArgs.isError === true, 'get_product_details {} → isError: true', noArgs.text);
 const missing = await tool('get_product_details', { id: missingId });
