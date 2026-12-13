@@ -39,7 +39,7 @@ storefront, cart, checkout or admin traffic.
 flowchart LR
   A["AI agent / MCP client<br>(or an in-browser agent via WebMCP)"] -- "POST /mcp" --> W
   subgraph CF["Cloudflare (your zone)"]
-    W["mcp-edge-woocommerce<br>Worker on 8 exact routes"] <--> C[("Edge cache<br>60 s products · 10 min categories")]
+    W["mcp-edge-woocommerce<br>Worker on 7 narrow routes"] <--> C[("Edge cache<br>60 s products · 10 min categories")]
   end
   W -- "1 GET per tool call<br>(public Store API, _fields only)" --> S["WooCommerce<br>/wp-json/wc/store/v1"]
 ```
@@ -54,6 +54,10 @@ flowchart LR
 | `/llms.txt`, `/llms-full.txt` | Your short and long AI handbook (free text) | `documents.llmsTxt` / `llmsFullTxt` set |
 | `/.well-known/ucp` | Universal Commerce Protocol manifest (MCP + Store API) | `ucp.merchant` set |
 | `/.well-known/security.txt` | RFC 9116 contact | `securityTxt` set |
+
+Each route pattern ends with `*` (`shop.example.com/llms.txt*`, `shop.example.com/mcp*`). Cloudflare
+matches routes against the whole URL including the query string, so without the wildcard a link such as
+`/llms.txt?utm_source=chatgpt.com` would skip the Worker and hit the origin.
 
 ## MCP tools
 
@@ -87,7 +91,7 @@ git clone https://github.com/lugosidomotor/mcp-edge-woocommerce.git
 cd mcp-edge-woocommerce
 
 cp store.config.example.mjs store.config.mjs   # describe your store (git-ignored)
-npm test                                       # 37 tests, no network
+npm test                                       # 39 tests, no network
 npm run routes -- --zone example.com           # validates the config, prints the routes block
 
 cp wrangler.example.toml wrangler.toml         # paste the routes block, pick a Worker name
@@ -140,7 +144,8 @@ from your own origin, which `allowedOrigins` admits; other origins are refused.
 ## Security and limits
 
 - **Read-only.** The Worker only issues `GET` requests to the public Store API. It holds no credentials.
-- **Exact routes.** It is bound to the paths above and passes anything else through untouched.
+- **Narrow routes.** It is bound to the paths above only. A path that merely shares a prefix with one of
+  them (`/llms.txt.bak`) is passed through to the origin untouched.
 - **Request limits.** 16 KB body cap (checked on `Content-Length` and while streaming), no JSON-RPC
   batches, `application/json` only, `Origin` checked on browser requests.
 - **Upstream limits.** One Store API request per tool call, 8 s timeout, 512 KB response cap, edge cache

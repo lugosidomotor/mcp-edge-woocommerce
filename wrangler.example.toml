@@ -3,16 +3,17 @@ name = "mcp-edge-woocommerce"
 main = "src/index.mjs"
 compatibility_date = "2025-12-01"
 
-# The Worker answers on exact paths of your shop's own hostname only; no workers.dev URL.
+# The Worker answers on a few paths of your shop's own hostname only; no workers.dev URL.
 workers_dev = false
 
+# Each pattern ends with "*": Cloudflare matches routes against the whole URL including the query string,
+# so "shop.example.com/llms.txt" alone would miss "shop.example.com/llms.txt?utm_source=x".
 routes = [
-  { pattern = "shop.example.com/llms.txt", zone_name = "example.com" },
-  { pattern = "shop.example.com/llms-full.txt", zone_name = "example.com" },
-  { pattern = "shop.example.com/.well-known/security.txt", zone_name = "example.com" },
-  { pattern = "shop.example.com/.well-known/ucp", zone_name = "example.com" },
-  { pattern = "shop.example.com/.well-known/agent-card.json", zone_name = "example.com" },
-  { pattern = "shop.example.com/.well-known/mcp.json", zone_name = "example.com" },
-  { pattern = "shop.example.com/mcp", zone_name = "example.com" },
-  { pattern = "shop.example.com/mcp/", zone_name = "example.com" },
+  { pattern = "shop.example.com/llms.txt*", zone_name = "example.com" },
+  { pattern = "shop.example.com/llms-full.txt*", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/security.txt*", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/ucp*", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/agent-card.json*", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/mcp.json*", zone_name = "example.com" },
+  { pattern = "shop.example.com/mcp*", zone_name = "example.com" },
 ]

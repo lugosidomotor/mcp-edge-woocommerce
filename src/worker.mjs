@@ -70,9 +70,20 @@ export function createWorker(config, deps = {}) {
 }
 
 /**
- * The exact paths this config serves – bind the Worker to these routes and nothing else.
+ * The exact paths this config serves.
  */
 export function listRoutes(config) {
   const { docs } = assemble(config, { fetch: () => Promise.reject(new Error('offline')), caches: null });
   return [...docs.routes.keys(), ...MCP_PATHS];
+}
+
+/**
+ * Cloudflare route patterns for these paths on `host`. Route matching includes the query string, so an
+ * exact pattern ("host/llms.txt") misses "host/llms.txt?utm_source=x" and the request falls through to the
+ * origin. Every pattern therefore ends with "*"; "/mcp*" covers both "/mcp" and "/mcp/". Other paths that
+ * happen to share a prefix (e.g. "/llms.txt.bak") reach the Worker too and are passed through untouched.
+ */
+export function routePatterns(config, host = new URL(normalizeConfig(config).siteUrl).hostname) {
+  const paths = listRoutes(config).filter((path) => path !== '/mcp/');
+  return paths.map((path) => `${host}${path}*`);
 }

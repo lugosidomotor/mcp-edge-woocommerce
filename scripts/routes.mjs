@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 /**
- * Validates a store config and prints the exact Worker routes it needs.
+ * Validates a store config and prints the Worker routes it needs.
  *
  *   node scripts/routes.mjs [--config store.config.mjs] [--zone example.com]
  *
  * Paste the printed block into wrangler.toml. Bind the Worker to these routes only: it never needs to
- * see storefront, cart, checkout or admin traffic.
+ * see storefront, cart, checkout or admin traffic. Each pattern ends with "*" so that URLs with a query
+ * string (?utm_source=…) still reach the Worker.
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { listRoutes } from '../src/worker.mjs';
+import { routePatterns } from '../src/worker.mjs';
 import { normalizeConfig } from '../src/config.mjs';
 
 const args = process.argv.slice(2);
@@ -37,13 +38,13 @@ try {
 
 const host = new URL(cfg.siteUrl).hostname;
 const zone = option('--zone', host.split('.').slice(-2).join('.'));
-const routes = listRoutes(config);
+const patterns = routePatterns(config, host);
 const expires = cfg.securityTxt ? Date.parse(cfg.securityTxt.expires) : null;
 
-console.log(`# ${cfg.brand} – ${routes.length} routes on ${host} (zone ${zone})`);
+console.log(`# ${cfg.brand} – ${patterns.length} routes on ${host} (zone ${zone})`);
 console.log('routes = [');
-for (const path of routes) {
-  console.log(`  { pattern = "${host}${path}", zone_name = "${zone}" },`);
+for (const pattern of patterns) {
+  console.log(`  { pattern = "${pattern}", zone_name = "${zone}" },`);
 }
 console.log(']');
 if (expires !== null && expires - Date.now() < 30 * 86400e3) {
