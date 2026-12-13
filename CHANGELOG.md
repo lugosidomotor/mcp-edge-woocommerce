@@ -1,5 +1,30 @@
 # Changelog
 
+## [4.1.1] – 2026-12-14
+
+Fixes from a review of 4.1.0, and the memory use of a full sync cut by more than half.
+
+### Fixed
+
+- **Memory.** A full sync no longer holds the catalog several times over: products are built one at a
+  time, changed ones are staged in chunks right away, unchanged ones leave only their ID, and price changes /
+  first appearances are computed in SQL. Offers are copied into their own strings: V8 substrings kept every
+  read buffer of the feed alive (33 MB → 12 MB for 2,574 offers). Measured: 7,722 offers sync with the heap
+  capped at 96 MB; the offer limit is now 6,000 (was 10,000, which did not fit).
+- **Staging is fenced** like publishing, and so is the failure bookkeeping: a run that lost its lease changes
+  nothing, not even `last_error`.
+- **A product with one invalid item keeps its whole previous version** instead of being rebuilt from its
+  valid variants.
+- **Sale and SKU / GTIN filters are variant-level**, together with price, stock, colour, size and material.
+- **UCP search**: the featured (first) variant is one that matches the search; a snapshot published between
+  the two reads of a search no longer breaks it (one retry, then missing products are left out).
+- **Unclosed items** reject the feed instead of silently merging two products; the fuzz test now also checks
+  that no item carries two products.
+- **Schema migrations keep history**: derived tables are rebuilt, the price history, first appearances
+  (moved to `product_history`) and the embedding bookkeeping are kept (schema 3; 4.1.0 data is migrated).
+- **Embeddings**: the model name is part of the hash (a new model re-embeds everything); a persistent gap
+  between the Vectorize index and the record is reconciled; an index with other dimensions is reported.
+
 ## [4.1.0] – 2026-12-14
 
 New capabilities of the catalog copy, a UCP catalog endpoint, and the fixes of an external review of 4.0.

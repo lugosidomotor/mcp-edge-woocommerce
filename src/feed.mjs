@@ -7,8 +7,9 @@
  *   downloaded. A feed without a build date, or a server without Range support, is downloaded in full.
  * - Streaming parse: items are handled as the body arrives (no document-sized string). XML comments are
  *   ignored, a "</item>" inside CDATA does not end an item, and the Google namespace may use any prefix.
- *   This is a parser for product feeds, not a general XML parser: a feed that is not well-formed enough to
- *   find its items is rejected, never half-read.
+ *   An item that is not closed before the next one starts rejects the feed (the two would merge). This is
+ *   a parser for product feeds, not a general XML parser: a feed it cannot read item by item is rejected,
+ *   never half-read.
  * - Offers are grouped into products by g:item_group_id (the parent product ID), and every offer is also kept
  *   as a variant row, so filters (colour, size, price, stock) are checked on one and the same variant.
  * - Prices must be in the store currency; an item with another currency, a sale price in a different
@@ -23,9 +24,10 @@ import { stripHtml } from './tools.mjs';
 
 export const HEAD_BYTES = 8192;
 export const FEED_MAX_CHARS = 128 * 1024 * 1024;
-// Everything parsed is held in memory until the snapshot is published: about 15 KB per offer including the
-// rows and their JSON. 10,000 offers stay well inside a Worker's 128 MB.
-export const FEED_MAX_OFFERS = 10_000;
+// The compact offers stay in memory until their products are built (about 5 KB each); products are built and
+// staged one at a time. Measured: 7,722 offers sync with the V8 heap capped at 96 MB, 10,000 do not. The
+// limit leaves headroom inside a Worker's 128 MB.
+export const FEED_MAX_OFFERS = 6_000;
 const MAX_VARIANTS_IN_DETAIL = 50;
 const MAX_IMAGES = 5;
 const GOOGLE_NS = 'http://base.google.com/ns/1.0';
@@ -174,6 +176,12 @@ export async function readFeed(stream, onItem, { maxChars = FEED_MAX_CHARS, maxI
         if (end < 0) {
           pos = start;
           break;
+        }
+        // Another item starting before this one's end means a missing closing tag: two products would merge.
+        ITEM_START.lastIndex = start + 1;
+        const next = ITEM_START.exec(buffer);
+        if (next && next.index < end) {
+          throw new FeedError(`item ${items + 1} is not closed before the next one starts`);
         }
         const close = end + tag.length + 3;
         if (++items > maxItems) {
@@ -366,29 +374,30 @@ export function toOffer(fields, cfg, now = Date.now()) {
   const window = sale ? parseSaleWindow(first(fields, 'sale_price_effective_date')) : null;
   const saleActive = Boolean(sale && (!window || ((window.start === null || window.start <= now) && (window.end === null || now < window.end))));
   const availability = String(first(fields, 'availability') ?? '').toLowerCase();
-  return {
-    offer: {
-      id: Number(id),
-      group,
-      isVariant: Boolean(first(fields, 'item_group_id')),
-      title: stripHtml(title),
-      description: stripHtml(first(fields, 'description') ?? '').slice(0, 2400),
-      link: first(fields, 'link'),
-      images: [...(fields.image_link ?? []), ...(fields.additional_image_link ?? [])].filter(Boolean).slice(0, 8),
-      stock: STOCK[availability] ?? 'unknown',
-      regular: price.amount,
-      current: saleActive ? sale.amount : price.amount,
-      onSale: saleActive,
-      // Future moments when this price changes by itself (a sale starts or ends).
-      boundaries: sale && window ? [window.start, window.end].filter((t) => t !== null && t > now) : [],
-      currency: price.currency,
-      codes: [first(fields, 'mpn'), first(fields, 'gtin')].filter(Boolean),
-      attributes: Object.fromEntries(['color', 'size', 'material'].map((k) => [k, first(fields, k)]).filter(([, v]) => v)),
-      brand: first(fields, 'brand'),
-      productType: first(fields, 'product_type'),
-      googleCategory: first(fields, 'google_product_category'),
-    },
+  const offer = {
+    id: Number(id),
+    group,
+    isVariant: Boolean(first(fields, 'item_group_id')),
+    title: stripHtml(title),
+    description: stripHtml(first(fields, 'description') ?? '').slice(0, 2400),
+    link: first(fields, 'link'),
+    images: [...(fields.image_link ?? []), ...(fields.additional_image_link ?? [])].filter(Boolean).slice(0, 8),
+    stock: STOCK[availability] ?? 'unknown',
+    regular: price.amount,
+    current: saleActive ? sale.amount : price.amount,
+    onSale: saleActive,
+    // Future moments when this price changes by itself (a sale starts or ends).
+    boundaries: sale && window ? [window.start, window.end].filter((t) => t !== null && t > now) : [],
+    currency: price.currency,
+    codes: [first(fields, 'mpn'), first(fields, 'gtin')].filter(Boolean),
+    attributes: Object.fromEntries(['color', 'size', 'material'].map((k) => [k, first(fields, k)]).filter(([, v]) => v)),
+    brand: first(fields, 'brand'),
+    productType: first(fields, 'product_type'),
+    googleCategory: first(fields, 'google_product_category'),
   };
+  // V8 keeps substrings as views of their source: every field would hold the whole read buffer (tens of KB)
+  // alive. A JSON round trip gives the offer its own small strings, so the buffers can be freed.
+  return { offer: JSON.parse(JSON.stringify(offer)) };
 }
 
 const STOCK_ORDER = ['instock', 'onbackorder', 'outofstock', 'unknown'];
@@ -403,12 +412,8 @@ export function combineStock(statuses) {
   return 'unknown';
 }
 
-/**
- * Groups offers into product records for the mirror (see src/sync.mjs).
- * @returns {{ records: object[], unmatchedCategories: number, nextPriceChange: number|null }}
- */
-export function buildRecords(offers, cfg, index) {
-  const scale = 10 ** cfg.currency.minorUnit;
+/** Offers grouped by product ID (feed order) and the next moment a price changes by itself. */
+export function groupOffers(offers) {
   const groups = new Map();
   let nextPriceChange = null;
   for (const offer of offers) {
@@ -420,135 +425,151 @@ export function buildRecords(offers, cfg, index) {
       nextPriceChange = nextPriceChange === null ? t : Math.min(nextPriceChange, t);
     }
   }
+  return { groups, nextPriceChange };
+}
 
+/**
+ * One product record from its offers (see src/sync.mjs, which builds them one at a time so that only the
+ * compact offers and the current product are in memory). categoryIds is empty when no store category matched.
+ */
+export function buildRecord(id, list, cfg, index) {
+  const scale = 10 ** cfg.currency.minorUnit;
+  const lead = list[0];
+  const variable = list.some((o) => o.isVariant);
+  const attributeValues = list.flatMap((o) => Object.values(o.attributes));
+  const name = variable ? groupName(list.map((o) => o.title), attributeValues) : lead.title;
+  let url = lead.link;
+  let slug = '';
+  try {
+    const u = new URL(lead.link);
+    if (variable) {
+      u.search = '';
+    }
+    u.hash = '';
+    url = u.href;
+    const last = u.pathname.split('/').filter(Boolean).pop() ?? '';
+    try {
+      slug = decodeURIComponent(last).toLowerCase();
+    } catch {
+      slug = last.toLowerCase();
+    }
+  } catch {
+    url = null;
+  }
+  const cheapest = list.reduce((a, b) => (b.current < a.current ? b : a));
+  const min = cheapest.current;
+  const max = Math.max(...list.map((o) => o.current));
+  const stock = combineStock(list.map((o) => o.stock));
+  const categoryId = index ? index.resolve(lead.productType, lead.link) : null;
+  const category = categoryId !== null ? index.byId.get(categoryId) : null;
+  const summary = {
+    id,
+    name,
+    slug,
+    sku: !variable && lead.codes.length ? lead.codes[0] : null,
+    url,
+    price: min,
+    regular_price: cheapest.regular,
+    sale_price: min,
+    currency: lead.currency,
+    ...(min !== max ? { price_range: { min, max } } : {}),
+    on_sale: list.some((o) => o.onSale),
+    // WooCommerce's meaning: can be ordered now (backorders included). stock_status says which.
+    in_stock: stock === 'instock' || stock === 'onbackorder',
+    stock_status: stock,
+    purchasable: max > 0,
+    short_description: lead.description.slice(0, 320),
+    categories: category ? [{ id: category.id, name: stripHtml(category.name), slug: String(category.slug ?? '') }] : [],
+    image: lead.images[0] ?? null,
+  };
+  const attributeTerms = (key) => [...new Set(list.map((o) => o.attributes[key]).filter(Boolean))];
+  const attributes = [
+    ['Color', attributeTerms('color')],
+    ['Size', attributeTerms('size')],
+    ['Material', attributeTerms('material')],
+    ['Brand', lead.brand ? [lead.brand] : []],
+  ]
+    .filter(([, terms]) => terms.length)
+    .map(([n, terms]) => ({ name: n, terms }));
+  const variants = list.map((o) => ({
+    id: o.id,
+    title: o.title,
+    text: fold([o.title, ...Object.values(o.attributes), ...o.codes].join(' ')),
+    color: fold(o.attributes.color ?? ''),
+    size: fold(o.attributes.size ?? ''),
+    material: fold(o.attributes.material ?? ''),
+    priceMin: Math.round(o.current * scale),
+    priceMax: Math.round(o.current * scale),
+    regularMinor: Math.round(o.regular * scale),
+    onSale: o.onSale,
+    stockStatus: o.stock,
+    sku: o.codes[0] ?? null,
+    codes: o.codes,
+    url: o.link ?? null,
+    image: o.images[0] ?? null,
+    attributes: o.attributes,
+    price: o.current,
+    regular: o.regular,
+  }));
+  const detail = {
+    ...summary,
+    description: lead.description.slice(0, 2400),
+    attributes,
+    images: [...new Set(lead.images)].slice(0, MAX_IMAGES),
+    ...(variable
+      ? {
+          variants: variants.slice(0, MAX_VARIANTS_IN_DETAIL).map((v) => ({
+            id: v.id,
+            name: v.title,
+            url: v.url,
+            price: v.price,
+            regular_price: v.regular,
+            in_stock: v.stockStatus === 'instock' || v.stockStatus === 'onbackorder',
+            stock_status: v.stockStatus,
+            attributes: v.attributes,
+            image: v.image,
+          })),
+        }
+      : {}),
+  };
+  const codes = [...new Set(list.flatMap((o) => o.codes))];
+  const categoryPath = categoryId !== null ? index.path(categoryId) : '';
+  return {
+    id,
+    slug,
+    skus: codes,
+    offerIds: variable ? list.map((o) => o.id) : [],
+    baseText: fold([name, lead.brand ?? ''].join(' ')),
+    nameSort: fold(name),
+    categoryIds: categoryId !== null ? [categoryId] : [],
+    googleCategory: lead.googleCategory,
+    priceMin: Math.round(min * scale),
+    priceMax: Math.round(max * scale),
+    onSale: summary.on_sale,
+    stockStatus: stock,
+    purchasable: summary.purchasable,
+    inCatalog: true,
+    inSearch: true,
+    popularityRank: null,
+    dateRank: null,
+    variants,
+    embedText: [name, categoryPath, ...attributes.map((a) => `${a.name}: ${a.terms.slice(0, 12).join(', ')}`), lead.description.slice(0, 400)].filter(Boolean).join('\n'),
+    summary,
+    detail,
+  };
+}
+
+/** All records at once (tests); the sync uses groupOffers + buildRecord. */
+export function buildRecords(offers, cfg, index) {
+  const { groups, nextPriceChange } = groupOffers(offers);
   const records = [];
   let unmatchedCategories = 0;
   for (const [id, list] of groups) {
-    const lead = list[0];
-    const variable = list.some((o) => o.isVariant);
-    const attributeValues = list.flatMap((o) => Object.values(o.attributes));
-    const name = variable ? groupName(list.map((o) => o.title), attributeValues) : lead.title;
-    let url = lead.link;
-    let slug = '';
-    try {
-      const u = new URL(lead.link);
-      if (variable) {
-        u.search = '';
-      }
-      u.hash = '';
-      url = u.href;
-      const last = u.pathname.split('/').filter(Boolean).pop() ?? '';
-      try {
-        slug = decodeURIComponent(last).toLowerCase();
-      } catch {
-        slug = last.toLowerCase();
-      }
-    } catch {
-      url = null;
-    }
-    const cheapest = list.reduce((a, b) => (b.current < a.current ? b : a));
-    const min = cheapest.current;
-    const max = Math.max(...list.map((o) => o.current));
-    const stock = combineStock(list.map((o) => o.stock));
-    const categoryId = index ? index.resolve(lead.productType, lead.link) : null;
-    if (categoryId === null) {
+    const record = buildRecord(id, list, cfg, index);
+    if (!record.categoryIds.length) {
       unmatchedCategories++;
     }
-    const category = categoryId !== null ? index.byId.get(categoryId) : null;
-    const summary = {
-      id,
-      name,
-      slug,
-      sku: !variable && lead.codes.length ? lead.codes[0] : null,
-      url,
-      price: min,
-      regular_price: cheapest.regular,
-      sale_price: min,
-      currency: lead.currency,
-      ...(min !== max ? { price_range: { min, max } } : {}),
-      on_sale: list.some((o) => o.onSale),
-      // WooCommerce's meaning: can be ordered now (backorders included). stock_status says which.
-      in_stock: stock === 'instock' || stock === 'onbackorder',
-      stock_status: stock,
-      purchasable: max > 0,
-      short_description: lead.description.slice(0, 320),
-      categories: category ? [{ id: category.id, name: stripHtml(category.name), slug: String(category.slug ?? '') }] : [],
-      image: lead.images[0] ?? null,
-    };
-    const attributeTerms = (key) => [...new Set(list.map((o) => o.attributes[key]).filter(Boolean))];
-    const attributes = [
-      ['Color', attributeTerms('color')],
-      ['Size', attributeTerms('size')],
-      ['Material', attributeTerms('material')],
-      ['Brand', lead.brand ? [lead.brand] : []],
-    ]
-      .filter(([, terms]) => terms.length)
-      .map(([n, terms]) => ({ name: n, terms }));
-    const variants = list.map((o) => ({
-      id: o.id,
-      title: o.title,
-      text: fold([o.title, ...Object.values(o.attributes), ...o.codes].join(' ')),
-      color: fold(o.attributes.color ?? ''),
-      size: fold(o.attributes.size ?? ''),
-      material: fold(o.attributes.material ?? ''),
-      priceMin: Math.round(o.current * scale),
-      priceMax: Math.round(o.current * scale),
-      regularMinor: Math.round(o.regular * scale),
-      onSale: o.onSale,
-      stockStatus: o.stock,
-      sku: o.codes[0] ?? null,
-      url: o.link ?? null,
-      image: o.images[0] ?? null,
-      attributes: o.attributes,
-      price: o.current,
-      regular: o.regular,
-    }));
-    const detail = {
-      ...summary,
-      description: lead.description.slice(0, 2400),
-      attributes,
-      images: [...new Set(lead.images)].slice(0, MAX_IMAGES),
-      ...(variable
-        ? {
-            variants: variants.slice(0, MAX_VARIANTS_IN_DETAIL).map((v) => ({
-              id: v.id,
-              name: v.title,
-              url: v.url,
-              price: v.price,
-              regular_price: v.regular,
-              in_stock: v.stockStatus === 'instock' || v.stockStatus === 'onbackorder',
-              stock_status: v.stockStatus,
-              attributes: v.attributes,
-              image: v.image,
-            })),
-          }
-        : {}),
-    };
-    const codes = [...new Set(list.flatMap((o) => o.codes))];
-    const categoryPath = categoryId !== null ? index.path(categoryId) : '';
-    records.push({
-      id,
-      slug,
-      skus: codes,
-      offerIds: variable ? list.map((o) => o.id) : [],
-      baseText: fold([name, lead.brand ?? ''].join(' ')),
-      nameSort: fold(name),
-      categoryIds: categoryId !== null ? [categoryId] : [],
-      googleCategory: lead.googleCategory,
-      priceMin: Math.round(min * scale),
-      priceMax: Math.round(max * scale),
-      onSale: summary.on_sale,
-      stockStatus: stock,
-      purchasable: summary.purchasable,
-      inCatalog: true,
-      inSearch: true,
-      popularityRank: null,
-      dateRank: null,
-      variants,
-      embedText: [name, categoryPath, ...attributes.map((a) => `${a.name}: ${a.terms.slice(0, 12).join(', ')}`), lead.description.slice(0, 400)].filter(Boolean).join('\n'),
-      summary,
-      detail,
-    });
+    records.push(record);
   }
   return { records, unmatchedCategories, nextPriceChange };
 }

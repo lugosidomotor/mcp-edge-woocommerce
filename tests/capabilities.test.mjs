@@ -136,13 +136,34 @@ test('a run that lost its lease publishes nothing', async () => {
   assert.equal(m.db.rows("SELECT value FROM sync_meta WHERE key = 'data_as_of'").length, 0);
 });
 
-test('a copy written by another schema version is rebuilt', async () => {
+test('schema 1 (4.0.0): derived tables rebuilt, old bookkeeping dropped', async () => {
   const m = setup();
-  m.db.sqlite.exec("CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO sync_meta VALUES ('schema_version', '1'), ('data_as_of', '1'); CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT, search_text TEXT)");
+  m.db.sqlite.exec("CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO sync_meta VALUES ('schema_version', '1'), ('synced_at', '1'); CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT, search_text TEXT)");
   const r = await m.sync();
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(m.db.rows("SELECT value FROM sync_meta WHERE key = 'schema_version'")[0].value, '2');
+  assert.equal(m.db.rows("SELECT value FROM sync_meta WHERE key = 'schema_version'")[0].value, '3');
+  assert.equal(m.db.rows("SELECT COUNT(*) AS n FROM sync_meta WHERE key = 'synced_at'")[0].n, 0);
   assert.equal((await m.call('get_product_details', { id: 500 })).data.id, 500);
+});
+
+test('schema 2 (4.1.0) → 3 keeps price history and first appearances', async () => {
+  const m = setup();
+  m.db.sqlite.exec(`CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO sync_meta VALUES ('schema_version', '2'), ('data_as_of', '1'), ('feed_build', 'old');
+    CREATE TABLE products (id INTEGER PRIMARY KEY, summary TEXT, first_seen_at INTEGER);
+    INSERT INTO products VALUES (101, '{}', ${T0 - 86400e3}), (500, '{}', NULL);
+    CREATE TABLE price_history (product_id INTEGER NOT NULL, variant_id INTEGER NOT NULL, old_price INTEGER NOT NULL, new_price INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+    INSERT INTO price_history VALUES (101, 101, 52900, 49900, ${T0 - 3600e3});`);
+  const r = await m.sync();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(m.db.rows('SELECT product_id, old_price, new_price FROM price_history').map((x) => ({ ...x })), [{ product_id: 101, old_price: 52900, new_price: 49900 }], 'history kept');
+  const firstSeen = Object.fromEntries(m.db.rows('SELECT product_id, first_seen_at FROM product_history').map((x) => [x.product_id, x.first_seen_at]));
+  assert.equal(firstSeen[101], T0 - 86400e3, 'first appearance kept');
+  assert.equal(firstSeen[500], null, 'still part of the baseline');
+  assert.equal(firstSeen[201], Date.parse(BUILD), 'not in the 4.1.0 copy: new now');
+  assert.equal(r.requests, 2, 'the feed build was reset, so the whole feed is read');
+  const changes = await m.call('get_catalog_changes', { days: 2 });
+  assert.deepEqual(changes.data.price_drops.map((x) => x.id), [101]);
 });
 
 // ---------------------------------------------------------------------------------------------------------
@@ -400,4 +421,101 @@ test('a feed delivered in one chunk is read like a streamed one (linear reader)'
 test('UCP needs a catalog copy', () => {
   assert.throws(() => normalizeConfig({ ...feedConfig(), catalog: { source: 'live' }, ucp: { enabled: true } }), /ucp needs a catalog copy/);
   assert.equal(normalizeConfig({ ...feedConfig(), catalog: { source: 'live' }, ucp: { enabled: false } }).ucp.enabled, false);
+});
+
+test('a new embedding model re-embeds everything; a persistent index gap is reconciled', async () => {
+  const doubles = semanticDoubles();
+  const env = { AI: doubles.AI, CATALOG_VECTORS: doubles.CATALOG_VECTORS };
+  const m = setup({ catalog: { semantic: { enabled: true, perSync: 50 } }, env });
+  assert.equal((await m.sync()).embeddings.embedded, 5);
+  const { createWorker } = await import('../src/worker.mjs');
+  const other = createWorker(feedConfig({ semantic: { enabled: true, perSync: 50, model: '@cf/other/model' } }), { fetch: m.server.fetch, caches: null, now: () => m.clock.now, log: () => {}, sync: { pauseMs: 0 } });
+  m.server.state.xml = feedXml({ build: 'Sun, 13 Dec 2026 11:00:00 +0000' }); // same products, new build
+  const next = await other.scheduled({}, m.env, {});
+  assert.equal(next.changed, 5, 'the embedding hash includes the model');
+  assert.equal(next.embeddings.embedded, 5);
+
+  let reported = 5;
+  doubles.CATALOG_VECTORS.describe = async () => ({ dimensions: 64, vectorCount: reported });
+  reported = 2; // the index lost vectors
+  assert.equal((await other.scheduled({}, m.env, {})).embeddings.reconciled, undefined, 'one run with a gap may just be indexing lag');
+  const fixed = await other.scheduled({}, m.env, {});
+  assert.deepEqual([fixed.embeddings.reconciled, fixed.embeddings.embedded], [true, 5], 'second run with the gap: everything re-embedded');
+  doubles.CATALOG_VECTORS.describe = async () => ({ dimensions: 1024, vectorCount: 5 });
+  m.db.sqlite.exec('DELETE FROM embeddings');
+  assert.match((await other.scheduled({}, m.env, {})).embeddings.error, /index has 1024 dimensions, the model returns 64/);
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// 4.1.1 review fixes
+// ---------------------------------------------------------------------------------------------------------
+
+test('one invalid variant keeps the whole product at its previous version', async () => {
+  const m = setup();
+  await m.sync();
+  m.server.state.xml = feedXml({ build: 'Sun, 13 Dec 2026 11:00:00 +0000', items: feedItems().map((x) => (x.includes('<g:id>503<') ? x.replace('89800 HUF', 'n/a') : x.replace('53800 HUF', '51800 HUF'))) });
+  const r = await m.sync();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const d = (await m.call('get_product_details', { id: 500 })).data;
+  assert.deepEqual(d.variants.map((v) => [v.id, v.price]), [[501, 53800], [502, 54800], [503, 89800]], 'not rebuilt from the two valid variants');
+});
+
+test('sale and SKU filters hold on the same variant as the others', async () => {
+  const items = [...feedItems(), ...sofaItems().map((x) => (x.includes('<g:id>702<') ? x.replace('<g:price>250000 HUF</g:price>', '<g:price>250000 HUF</g:price>\n      <g:sale_price>240000 HUF</g:sale_price>\n      <g:mpn>LOUNGE-BLUE</g:mpn>') : x))];
+  const m = setup({ xml: feedXml({ items }) });
+  await m.sync();
+  assert.deepEqual(ids(await m.call('search_products', { query: 'piros kanapé', on_sale: true })), [], 'the red one is not on sale; the blue one is');
+  assert.deepEqual(ids(await m.call('search_products', { query: 'kék kanapé', on_sale: true })), [700]);
+  assert.deepEqual(ids(await m.call('search_products', { sku: 'LOUNGE-BLUE', color: 'piros' })), [], 'the SKU belongs to the blue variant');
+  assert.deepEqual((await m.call('search_products', { sku: 'LOUNGE-BLUE' })).data.products[0].matching_variant_ids, [702]);
+});
+
+test('UCP search: the featured variant matches the search; a snapshot change in between is survived', async () => {
+  const m = setup();
+  await m.sync();
+  const big = await m.ucp('search_catalog', { filters: { price: { min: 6000000 } } });
+  assert.equal(big.data.products[0].variants[0].id, '503', 'the only variant at 60 000 Ft or more comes first');
+  assert.equal(big.data.products[0].variants.length, 1);
+
+  const batch = m.db.batch.bind(m.db);
+  let removedOnce = false;
+  m.db.batch = async (statements) => {
+    const result = await batch(statements);
+    if (!removedOnce && statements.some((s) => s.sql.includes('COUNT(*) OVER'))) {
+      removedOnce = true; // a new snapshot without product 101 is published right after the search read
+      m.db.sqlite.exec('DELETE FROM products WHERE id = 101; DELETE FROM product_details WHERE id = 101; DELETE FROM product_variants WHERE product_id = 101');
+    }
+    return result;
+  };
+  const r = await m.ucp('search_catalog', { filters: { categories: ['Kaspók', 'Bútorok'] } });
+  assert.equal(r.isError, false, r.text);
+  assert.ok(!r.data.products.some((p) => p.id === '101'));
+  assert.ok(r.data.products.length > 0);
+});
+
+test('staging writes are fenced: a run that lost its lease stages nothing', async () => {
+  const m = setup();
+  const batch = m.db.batch.bind(m.db);
+  m.db.batch = async (statements) => {
+    const result = await batch(statements);
+    if (statements.some((s) => s.sql.startsWith('DELETE FROM stage_products'))) {
+      m.db.sqlite.prepare("UPDATE sync_meta SET value = '9999999999999|someone-else' WHERE key = 'lease'").run();
+    }
+    return result;
+  };
+  const r = await m.sync();
+  assert.equal(r.error, 'the lease was lost before publishing; nothing published');
+  for (const t of ['stage_products', 'stage_details', 'stage_variants', 'stage_categories']) {
+    assert.equal(m.db.rows(`SELECT COUNT(*) AS n FROM ${t}`)[0].n, 0, `${t} untouched`);
+  }
+  assert.equal(m.db.rows("SELECT COUNT(*) AS n FROM sync_meta WHERE key = 'last_error'")[0].n, 0, 'its failure is not recorded over the new owner');
+});
+
+test('an unclosed item rejects the feed instead of merging two products', async () => {
+  const items = feedItems();
+  items[1] = items[1].replace('</item>', '');
+  const m = setup({ xml: feedXml({ items }) });
+  const r = await m.sync();
+  assert.equal(r.ok, false);
+  assert.match(r.error, /item 2 is not closed before the next one starts; nothing published/);
 });

@@ -241,7 +241,7 @@ export function buildUcpTools(cfg, mirror) {
           }
           offset = Number(m[1]);
         }
-        const r = await mirror.searchProducts(ctx, {
+        const filter = {
           terms: query ? query.split(/\s+/).map(fold).filter(Boolean).slice(0, 8) : [],
           searchMode: Boolean(query),
           categoryValues: categories,
@@ -253,15 +253,29 @@ export function buildUcpTools(cfg, mirror) {
           order: 'desc',
           limit,
           offset,
-        });
-        const loaded = await mirror.loadProducts(ctx, { ids: r.products.map((p) => p.id) });
-        const products = r.products.map((p) => {
-          const item = loaded.products.get(p.id);
-          const matching = new Set((p.matching_variant_ids ?? []).map(Number));
-          const lead = featured(item.variants);
-          const rest = item.variants.filter((v) => v !== lead && (matching.size === 0 || matching.has(v.variant_id)));
-          return toProduct(item, [lead, ...rest].slice(0, VARIANTS_IN_SEARCH).map((v) => toVariant(v, item.detail)), r.asOf);
-        });
+        };
+        // Matches and their variants come from two reads; a snapshot published in between can remove a
+        // product: read again once, then leave out whatever is still missing.
+        let r;
+        let loaded;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          r = await mirror.searchProducts(ctx, filter);
+          loaded = await mirror.loadProducts(ctx, { ids: r.products.map((p) => p.id) });
+          if (r.products.every((p) => loaded.products.has(p.id)) || attempt === 1) {
+            break;
+          }
+        }
+        const products = r.products
+          .filter((p) => loaded.products.has(p.id))
+          .map((p) => {
+            const item = loaded.products.get(p.id);
+            const matching = new Set((p.matching_variant_ids ?? []).map(Number));
+            // The featured (first) variant is one that matches the search, when the search was about variants.
+            const eligible = matching.size ? item.variants.filter((v) => matching.has(v.variant_id)) : item.variants;
+            const pool = eligible.length ? eligible : item.variants;
+            const lead = featured(pool);
+            return toProduct(item, [lead, ...pool.filter((v) => v !== lead)].slice(0, VARIANTS_IN_SEARCH).map((v) => toVariant(v, item.detail)), r.asOf);
+          });
         const hasNext = offset + limit < r.total;
         return {
           ucp: ucpMeta(),
