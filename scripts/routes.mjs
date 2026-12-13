@@ -1,0 +1,51 @@
+#!/usr/bin/env node
+/**
+ * Validates a store config and prints the exact Worker routes it needs.
+ *
+ *   node scripts/routes.mjs [--config store.config.mjs] [--zone example.com]
+ *
+ * Paste the printed block into wrangler.toml. Bind the Worker to these routes only: it never needs to
+ * see storefront, cart, checkout or admin traffic.
+ */
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { listRoutes } from '../src/worker.mjs';
+import { normalizeConfig } from '../src/config.mjs';
+
+const args = process.argv.slice(2);
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+};
+
+const file = resolve(option('--config', 'store.config.mjs'));
+let config;
+try {
+  config = (await import(pathToFileURL(file).href)).default;
+} catch (error) {
+  console.error(`Cannot load ${file}: ${error.message}\nCopy store.config.example.mjs to store.config.mjs first.`);
+  process.exit(1);
+}
+
+let cfg;
+try {
+  cfg = normalizeConfig(config);
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
+const host = new URL(cfg.siteUrl).hostname;
+const zone = option('--zone', host.split('.').slice(-2).join('.'));
+const routes = listRoutes(config);
+const expires = cfg.securityTxt ? Date.parse(cfg.securityTxt.expires) : null;
+
+console.log(`# ${cfg.brand} – ${routes.length} routes on ${host} (zone ${zone})`);
+console.log('routes = [');
+for (const path of routes) {
+  console.log(`  { pattern = "${host}${path}", zone_name = "${zone}" },`);
+}
+console.log(']');
+if (expires !== null && expires - Date.now() < 30 * 86400e3) {
+  console.warn(`\nWarning: securityTxt.expires (${cfg.securityTxt.expires}) is less than 30 days away – move it forward.`);
+}

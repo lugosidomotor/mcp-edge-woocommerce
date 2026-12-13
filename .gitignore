@@ -1,0 +1,10 @@
+# Your store's config and deployment settings stay private.
+store.config.mjs
+wrangler.toml
+.dev.vars
+
+node_modules/
+.wrangler/
+dist/
+*.log
+.DS_Store

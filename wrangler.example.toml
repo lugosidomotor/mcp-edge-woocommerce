@@ -1,0 +1,18 @@
+# Copy to wrangler.toml (git-ignored) and adjust. `npm run routes` prints the routes block for your config.
+name = "mcp-edge-woocommerce"
+main = "src/index.mjs"
+compatibility_date = "2025-12-01"
+
+# The Worker answers on exact paths of your shop's own hostname only; no workers.dev URL.
+workers_dev = false
+
+routes = [
+  { pattern = "shop.example.com/llms.txt", zone_name = "example.com" },
+  { pattern = "shop.example.com/llms-full.txt", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/security.txt", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/ucp", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/agent-card.json", zone_name = "example.com" },
+  { pattern = "shop.example.com/.well-known/mcp.json", zone_name = "example.com" },
+  { pattern = "shop.example.com/mcp", zone_name = "example.com" },
+  { pattern = "shop.example.com/mcp/", zone_name = "example.com" },
+]

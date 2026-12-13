@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-labelledby="title">
+  <title id="title">mcp-edge-woocommerce</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7F54B3"/>
+      <stop offset="1" stop-color="#F6821F"/>
+    </linearGradient>
+  </defs>
+  <rect width="200" height="200" rx="44" fill="url(#bg)"/>
+  <!-- shopping bag -->
+  <path d="M52 76h96l-7.5 76.5a11 11 0 0 1-11 9.5H70.5a11 11 0 0 1-11-9.5z" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M78 76V66a22 22 0 0 1 44 0v10" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/>
+  <!-- agent ↔ store link -->
+  <circle cx="80" cy="120" r="10" fill="#fff"/>
+  <circle cx="120" cy="120" r="10" fill="#fff"/>
+  <path d="M90 120h20" stroke="#fff" stroke-width="7" stroke-linecap="round"/>
+  <!-- edge spark -->
+  <path d="M150 30l-10 18h10l-8 16" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+</svg>

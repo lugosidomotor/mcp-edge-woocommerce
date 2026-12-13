@@ -1,0 +1,19 @@
+{
+  "name": "mcp-edge-woocommerce",
+  "version": "3.0.0",
+  "description": "Read-only MCP server and AI discovery files (llms.txt, agent card, UCP, mcp.json) for any WooCommerce store, as a Cloudflare Worker on a few exact routes. No plugin, zero dependencies.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "Dömötör Lugosi (https://lugosidomotor.hu)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "routes": "node scripts/routes.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "build": "npx --yes wrangler@4 deploy --dry-run --outdir dist",
+    "deploy": "npx --yes wrangler@4 deploy"
+  }
+}

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Unit and integration tests (node:test, Store API mocked)
+        run: node --test "tests/*.test.mjs"
+      - name: Versions match (package.json, src/version.mjs, CHANGELOG.md)
+        run: |
+          node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            import { VERSION } from './src/version.mjs';
+            const pkg = JSON.parse(readFileSync('package.json', 'utf8')).version;
+            const log = /^## \[?(\d+\.\d+\.\d+)/m.exec(readFileSync('CHANGELOG.md', 'utf8'))?.[1];
+            if (pkg !== VERSION || log !== VERSION) { console.error({ pkg, VERSION, log }); process.exit(1); }
+            console.log('version', VERSION);
+          "
+      - name: Example config is valid
+        run: node scripts/routes.mjs --config store.config.example.mjs
+
+  worker-bundle:
+    name: Wrangler dry-run bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Bundle the Worker with the example config, without deploying
+        run: |
+          cp store.config.example.mjs store.config.mjs
+          npx --yes wrangler@4 deploy --dry-run --config wrangler.example.toml --outdir dist

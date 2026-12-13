@@ -1,0 +1,78 @@
+/**
+ * mcp-edge-woocommerce – a read-only MCP server and AI discovery files for a WooCommerce store,
+ * running as a Cloudflare Worker on a handful of exact routes in front of the shop.
+ *
+ * The Worker should only be bound to the routes it serves (see `listRoutes`). Anything else that
+ * reaches it is passed through to the origin unchanged.
+ */
+import { normalizeConfig } from './config.mjs';
+import { buildDocuments } from './documents.mjs';
+import { createMcpHandler } from './mcp.mjs';
+import { createStoreApi } from './store-api.mjs';
+import { buildTools } from './tools.mjs';
+
+const MCP_PATHS = ['/mcp', '/mcp/'];
+
+function serveStatic(request, body, contentType) {
+  const headers = (cacheControl) => ({
+    'Content-Type': contentType,
+    'Cache-Control': cacheControl,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Accept, Content-Type',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  switch (request.method) {
+    case 'OPTIONS':
+      return new Response(null, { status: 204, headers: headers('no-store') });
+    case 'HEAD':
+      return new Response(null, { status: 200, headers: headers('public, max-age=3600') });
+    case 'GET':
+      return new Response(body, { status: 200, headers: headers('public, max-age=3600') });
+    default:
+      return new Response('Method Not Allowed', {
+        status: 405,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET, HEAD, OPTIONS', 'X-Content-Type-Options': 'nosniff' },
+      });
+  }
+}
+
+function assemble(rawConfig, deps = {}) {
+  const cfg = normalizeConfig(rawConfig);
+  const fetchImpl = deps.fetch ?? ((...args) => fetch(...args));
+  const cachesImpl = deps.caches !== undefined ? deps.caches : typeof caches === 'undefined' ? null : caches;
+  const api = createStoreApi({ siteUrl: cfg.siteUrl, userAgent: cfg.server.userAgent, fetch: fetchImpl, caches: cachesImpl, timeoutMs: deps.timeoutMs, maxBytes: deps.maxBytes });
+  const tools = buildTools(cfg, api);
+  const docs = buildDocuments(cfg, tools);
+  return { cfg, fetchImpl, tools, docs, mcp: createMcpHandler(cfg, tools, docs.discoveryBody) };
+}
+
+/**
+ * @param {object} config  the store config (see store.config.example.mjs)
+ * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes }
+ * @returns {{fetch(request: Request, env: object, ctx: ExecutionContext): Promise<Response>}}
+ */
+export function createWorker(config, deps = {}) {
+  const { fetchImpl, docs, mcp } = assemble(config, deps);
+  return {
+    async fetch(request, _env, ctx) {
+      const { pathname } = new URL(request.url);
+      if (MCP_PATHS.includes(pathname)) {
+        return mcp(request, ctx);
+      }
+      const doc = docs.routes.get(pathname);
+      if (doc) {
+        return serveStatic(request, doc.body, doc.contentType);
+      }
+      return fetchImpl(request);
+    },
+  };
+}
+
+/**
+ * The exact paths this config serves – bind the Worker to these routes and nothing else.
+ */
+export function listRoutes(config) {
+  const { docs } = assemble(config, { fetch: () => Promise.reject(new Error('offline')), caches: null });
+  return [...docs.routes.keys(), ...MCP_PATHS];
+}
