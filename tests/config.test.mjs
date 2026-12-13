@@ -26,7 +26,7 @@ test('config errors are collected and reported together', () => {
       assert.match(error.message, /brand is required/);
       assert.match(error.message, /currency\.minorUnit/);
       assert.match(error.message, /securityTxt\.contact/);
-      assert.match(error.message, /ucp\.merchant/);
+      assert.match(error.message, /ucp: the \/\.well-known\/ucp manifest was removed/);
       return true;
     },
   );

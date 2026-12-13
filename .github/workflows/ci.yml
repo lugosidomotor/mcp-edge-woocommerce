@@ -49,4 +49,4 @@ jobs:
       - name: Bundle the Worker with the example config, without deploying
         run: |
           cp store.config.example.mjs store.config.mjs
-          npx --yes wrangler@4 deploy --dry-run --config wrangler.example.toml --outdir dist
+          npx --yes wrangler@4.173.1 deploy --dry-run --config wrangler.example.toml --outdir dist

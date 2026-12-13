@@ -2,16 +2,17 @@
  * The static discovery documents, built once from the config:
  *   /llms.txt, /llms-full.txt          – free text from the config (string or function)
  *   /.well-known/security.txt          – RFC 9116
- *   /.well-known/ucp                   – Universal Commerce Protocol manifest
- *   /.well-known/agent-card.json       – agent discovery card pointing at the MCP endpoint
- *   /.well-known/mcp.json              – MCP server metadata (also returned by GET /mcp)
+ *   /.well-known/mcp.json              – MCP server metadata (informal, widely read by agents)
+ *   /.well-known/agent-card.json       – opt-in custom discovery card (NOT an A2A agent card)
  * A document whose config section is missing is not served; that path then passes through to the origin.
+ *
+ * What these documents claim must match what the server does. The UCP manifest of earlier versions was
+ * removed because the UCP catalog tools are not implemented.
  */
+import { SUPPORTED_VERSIONS } from './mcp.mjs';
 import { VERSION } from './version.mjs';
 
-export const MCP_SPEC_VERSION = '2025-03-26';
-const UCP_VERSION = '2026-01-11';
-const UCP_SPEC = `https://ucp.dev/${UCP_VERSION}/specification/overview/`;
+export const MCP_SPEC_VERSION = SUPPORTED_VERSIONS[0];
 
 const TEXT = 'text/plain; charset=utf-8';
 const JSON_TYPE = 'application/json; charset=utf-8';
@@ -24,7 +25,7 @@ export function buildDocuments(cfg, tools) {
   const site = cfg.siteUrl;
   const context = { siteUrl: site, brand: cfg.brand, updated: cfg.updated, version: VERSION };
   const routes = new Map();
-  const has = { llms: cfg.documents.llmsTxt !== undefined, llmsFull: cfg.documents.llmsFullTxt !== undefined, ucp: Boolean(cfg.ucp) };
+  const has = { llms: cfg.documents.llmsTxt !== undefined, llmsFull: cfg.documents.llmsFullTxt !== undefined };
 
   if (has.llms) {
     routes.set('/llms.txt', { body: render(cfg.documents.llmsTxt, context), contentType: TEXT });
@@ -43,79 +44,55 @@ export function buildDocuments(cfg, tools) {
     routes.set('/.well-known/security.txt', { body: `${lines.join('\n')}\n`, contentType: TEXT });
   }
 
-  if (cfg.ucp) {
-    const storeApi = `${site}/wp-json/wc/store/v1`;
-    const manifest = {
-      ucp: {
-        version: UCP_VERSION,
-        services: {
-          'dev.ucp.shopping': {
-            version: UCP_VERSION,
-            spec: UCP_SPEC,
-            mcp: { endpoint: `${site}/mcp`, schema: `${site}/.well-known/mcp.json`, transport: 'streamable-http', auth: 'none', mode: 'read-only' },
-            rest: {
-              endpoint: storeApi,
-              schema: `${storeApi}/`,
-              catalog_products: `${storeApi}/products`,
-              catalog_categories: `${storeApi}/products/categories`,
-              auth: 'none',
-              mode: 'read-only',
-            },
-          },
-        },
-        capabilities: ['dev.ucp.shopping.catalog.search', 'dev.ucp.shopping.catalog.lookup'].map((name) => ({ name, version: UCP_VERSION, spec: UCP_SPEC, schema: `${site}/.well-known/mcp.json` })),
-      },
-      merchant: cfg.ucp.merchant,
-    };
-    routes.set('/.well-known/ucp', { body: JSON.stringify(manifest, null, 2), contentType: JSON_TYPE });
-  }
-
-  const ac = cfg.agentCard;
-  const toolNames = tools.map((t) => t.name);
-  const defaultSkills = [
-    { id: 'product-search', name: 'Live Catalog Search (MCP)', description: `Search the live ${cfg.brand} catalog by keyword, category, price range and stock via MCP tool 'search_products'.`, tags: ['ecommerce', 'catalog', 'search'] },
-    { id: 'category-browse', name: 'Browse Categories (MCP)', description: "List active categories with live product counts via MCP tool 'list_categories'.", tags: ['categories', 'catalog'] },
-  ];
-  if (toolNames.includes('get_store_info')) {
-    defaultSkills.push({ id: 'store-info', name: 'Store Information (MCP)', description: "Retrieve verified store, shipping, payment and returns information via MCP tool 'get_store_info'.", tags: ['store', 'shipping', 'faq'] });
-  }
-  const agentCard = {
-    name: ac.name ?? `${cfg.brand} Catalog Discovery`,
-    description: ac.description ?? `Read-only discovery card for ${cfg.brand}. Connect via the Model Context Protocol (MCP) endpoint at /mcp to search the live catalog with prices in ${cfg.currency.code} and stock.`,
-    url: `${site}/mcp`,
-    protocol: 'mcp',
-    mcpEndpoint: `${site}/mcp`,
-    version: VERSION,
-    documentationUrl: has.llms ? `${site}/llms.txt` : `${site}/.well-known/mcp.json`,
-    provider: { organization: ac.organization ?? cfg.brand, url: site },
-    capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: false },
-    defaultInputModes: ['application/json'],
-    defaultOutputModes: ['application/json'],
-    authentication: { schemes: ['none'] },
-    skills: ac.skills ?? defaultSkills,
-    links: {
-      ...(has.llms ? { llms_txt: `${site}/llms.txt` } : {}),
-      ...(has.llmsFull ? { llms_full_txt: `${site}/llms-full.txt` } : {}),
-      mcp_discovery: `${site}/.well-known/mcp.json`,
-      ...(has.ucp ? { ucp_manifest: `${site}/.well-known/ucp` } : {}),
-      ...(ac.links ?? {}),
-    },
-  };
-  routes.set('/.well-known/agent-card.json', { body: JSON.stringify(agentCard, null, 2), contentType: JSON_TYPE });
-
   const discovery = {
     mcpVersion: MCP_SPEC_VERSION,
+    protocolVersions: SUPPORTED_VERSIONS,
     name: cfg.server.name,
     version: VERSION,
     description: cfg.discovery.description ?? `Read-only Model Context Protocol (MCP) server for searching the live ${cfg.brand} catalog and store information.`,
-    transport: { type: 'streamable-http', endpoint: `${site}/mcp` },
+    transport: { type: 'streamable-http', endpoint: `${site}/mcp`, responses: 'application/json', sessions: false },
     authentication: { type: 'none' },
     capabilities: { tools: true, resources: false, prompts: false },
-    tools: tools.map((t) => ({ name: t.name, description: t.description })),
+    tools: tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: true })),
     documentation: has.llms ? `${site}/llms.txt` : `${site}/.well-known/mcp.json`,
   };
-  const discoveryBody = JSON.stringify(discovery, null, 2);
-  routes.set('/.well-known/mcp.json', { body: discoveryBody, contentType: JSON_TYPE });
+  routes.set('/.well-known/mcp.json', { body: JSON.stringify(discovery, null, 2), contentType: JSON_TYPE });
 
-  return { routes, discoveryBody };
+  const ac = cfg.agentCard;
+  if (ac) {
+    const toolNames = tools.map((t) => t.name);
+    const defaultSkills = [
+      { id: 'product-search', name: 'Live Catalog Search (MCP)', description: `Search the live ${cfg.brand} catalog by keyword, category, price range and stock via MCP tool 'search_products'.`, tags: ['ecommerce', 'catalog', 'search'] },
+      { id: 'category-browse', name: 'Browse Categories (MCP)', description: "List active categories with live product counts via MCP tool 'list_categories'.", tags: ['categories', 'catalog'] },
+    ];
+    if (toolNames.includes('get_store_info')) {
+      defaultSkills.push({ id: 'store-info', name: 'Store Information (MCP)', description: "Retrieve verified store, shipping, payment and returns information via MCP tool 'get_store_info'.", tags: ['store', 'shipping', 'faq'] });
+    }
+    const agentCard = {
+      name: ac.name ?? `${cfg.brand} Catalog Discovery`,
+      description:
+        ac.description ??
+        `Read-only discovery card for ${cfg.brand}. Connect via the Model Context Protocol (MCP) endpoint at /mcp to search the live catalog with prices in ${cfg.currency.code} and stock.`,
+      notice: 'Custom discovery card for an MCP server. This is not an A2A (Agent2Agent) agent and exposes no A2A interface.',
+      url: `${site}/mcp`,
+      protocol: 'mcp',
+      mcpEndpoint: `${site}/mcp`,
+      version: VERSION,
+      documentationUrl: has.llms ? `${site}/llms.txt` : `${site}/.well-known/mcp.json`,
+      provider: { organization: ac.organization ?? cfg.brand, url: site },
+      defaultInputModes: ['application/json'],
+      defaultOutputModes: ['application/json'],
+      authentication: { schemes: ['none'] },
+      skills: ac.skills ?? defaultSkills,
+      links: {
+        ...(has.llms ? { llms_txt: `${site}/llms.txt` } : {}),
+        ...(has.llmsFull ? { llms_full_txt: `${site}/llms-full.txt` } : {}),
+        mcp_discovery: `${site}/.well-known/mcp.json`,
+        ...(ac.links ?? {}),
+      },
+    };
+    routes.set('/.well-known/agent-card.json', { body: JSON.stringify(agentCard, null, 2), contentType: JSON_TYPE });
+  }
+
+  return { routes };
 }

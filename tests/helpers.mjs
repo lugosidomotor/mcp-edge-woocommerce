@@ -95,7 +95,9 @@ export function mockStore({ products = CATALOG, categories = CATEGORIES, overrid
       return found ? json(found) : json({ code: 'woocommerce_rest_product_invalid_id', message: 'Invalid ID.', data: { status: 404 } }, 404);
     }
     if (path === '/products/categories') {
-      return json(categories.slice(0, Number(q.get('per_page') || 10)));
+      const perPage = Number(q.get('per_page') || 10);
+      const page = Number(q.get('page') || 1);
+      return json(categories.slice((page - 1) * perPage, page * perPage), 200, { 'X-WP-Total': String(categories.length), 'X-WP-TotalPages': String(Math.ceil(categories.length / perPage)) });
     }
     return json({ code: 'rest_no_route', message: 'No route was found matching the URL and request method.' }, 404);
   };
@@ -120,25 +122,43 @@ export function mockCaches() {
 
 export function makeWorker(configOverrides = {}, storeOpts = {}, deps = {}) {
   const store = mockStore(storeOpts);
-  const worker = createWorker({ ...exampleConfig, ...configOverrides }, { fetch: store.fetch, caches: null, ...deps });
-  return { worker, store };
+  const logs = [];
+  const worker = createWorker({ ...exampleConfig, ...configOverrides }, { fetch: store.fetch, caches: null, log: (line) => logs.push(JSON.parse(line)), ...deps });
+  return { worker, store, logs };
 }
 
-export async function rpc(worker, method, params, { id = 1, headers = {} } = {}) {
-  const body = { jsonrpc: '2.0', method, ...(id === null ? {} : { id }), ...(params === undefined ? {} : { params }) };
-  const res = await worker.fetch(new Request(`${SITE}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }), {}, {});
+export async function post(worker, body, headers = {}) {
+  const res = await worker.fetch(
+    new Request(`${SITE}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    {},
+    {},
+  );
   const text = await res.text();
   return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : null };
 }
 
+export async function rpc(worker, method, params, { id = 1, headers = {} } = {}) {
+  const body = { jsonrpc: '2.0', method, ...(id === null ? {} : { id }), ...(params === undefined ? {} : { params }) };
+  return post(worker, body, headers);
+}
+
 /**
- * Calls a tool and returns { isError, text, data } (data = parsed JSON when the tool succeeded).
+ * A stateless MCP 2026-07-28 request: version in _meta and headers, Mcp-Method / Mcp-Name set.
  */
-export async function callTool(worker, name, args) {
-  const { body } = await rpc(worker, 'tools/call', { name, ...(args === undefined ? {} : { arguments: args }) });
+export async function modern(worker, method, params = {}, { id = 1, headers = {} } = {}) {
+  const body = { jsonrpc: '2.0', method, ...(id === null ? {} : { id }), params: { ...params, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, ...(params._meta ?? {}) } } };
+  const base = { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': method, ...(method === 'tools/call' ? { 'Mcp-Name': params.name } : {}) };
+  return post(worker, body, { ...base, ...headers });
+}
+
+/**
+ * Calls a tool and returns { isError, text, data, structured } (data = parsed JSON when the tool succeeded).
+ */
+export async function callTool(worker, name, args, headers = {}) {
+  const { body } = await rpc(worker, 'tools/call', { name, ...(args === undefined ? {} : { arguments: args }) }, { headers });
   if (body.error) {
     return { rpcError: body.error };
   }
   const text = body.result.content[0].text;
-  return { isError: body.result.isError, text, data: body.result.isError ? null : JSON.parse(text) };
+  return { isError: body.result.isError, text, data: body.result.isError ? null : JSON.parse(text), structured: body.result.structuredContent };
 }

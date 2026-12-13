@@ -39,7 +39,16 @@ export default {
     excludeCategoryIds: [15],
     // Leave out products that cannot be bought online (price 0, catalogue-only). Default: true.
     hideUnpurchasable: true,
+    // Sort fields offered to agents. Drop 'price' if price-sorted queries are slow on your store: every
+    // uncached search then runs that query on the origin. Default: all four.
+    orderby: ['popularity', 'date', 'title', 'price'],
+    // Call the Store API as "/?rest_route=/wc/store/v1/…" instead of "/wp-json/wc/store/v1/…", so edge
+    // rate limits on /wp-json/wc/store/ do not count the Worker's own requests. Default: false.
+    restRoute: false,
   },
+
+  // One JSON log line per tool call (Workers Logs). Search texts only with logQueries. No IPs are logged.
+  analytics: { log: true, logQueries: false },
 
   // Examples shown in the tool parameter descriptions; they help models phrase good queries.
   examples: {
@@ -94,8 +103,8 @@ export default {
 - [Contact](${siteUrl}/contact/)
 
 ## Machine interfaces
-- [MCP discovery](${siteUrl}/.well-known/mcp.json)
-- [Live read-only MCP endpoint](${siteUrl}/mcp)
+- [MCP server metadata](${siteUrl}/.well-known/mcp.json)
+- [Live read-only MCP endpoint](${siteUrl}/mcp) (POST, JSON-RPC 2.0)
 `,
     llmsFullTxt: ({ siteUrl, brand, updated }) => `# ${brand} – AI handbook
 
@@ -115,22 +124,10 @@ list_categories, get_store_info.
     preferredLanguages: ['en', 'de'],
   },
 
-  // Universal Commerce Protocol manifest (/.well-known/ucp). The merchant object is published as is.
-  ucp: {
-    merchant: {
-      name: 'Example Living',
-      legal_name: 'Example Living GmbH',
-      country: 'DE',
-      currency: 'EUR',
-      languages: ['en', 'de'],
-      website: SITE,
-      shop_url: `${SITE}/shop/`,
-      contact_url: `${SITE}/contact/`,
-    },
-  },
-
-  // Agent discovery card (/.well-known/agent-card.json). Everything is optional; sensible defaults apply.
+  // Optional custom discovery card at /.well-known/agent-card.json. Off by default: that path belongs to
+  // the A2A protocol and this server is not an A2A agent. Set enabled: true only if you want it anyway.
   agentCard: {
+    enabled: false,
     organization: 'Example Living GmbH',
     links: { faq: `${SITE}/faq/`, contact: `${SITE}/contact/` },
   },

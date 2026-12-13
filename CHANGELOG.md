@@ -1,5 +1,59 @@
 # Changelog
 
+## [3.1.0] – 2026-12-13
+
+Protocol compliance, honest discovery documents and hardening, after an external review and a production
+incident (uncached price-sorted Store API queries took 45–93 s on the origin and a handful of them made the
+shop's dynamic pages time out).
+
+### Added
+
+- **MCP protocol versions `2025-06-18`, `2025-11-25` and `2026-07-28`.** Legacy clients still use
+  `initialize`; 2026-07-28 clients are served statelessly (`server/discover`, version in `_meta` and the
+  `MCP-Protocol-Version` header, required `Mcp-Method` / `Mcp-Name` headers, `resultType`, `ttlMs` and
+  `cacheScope` on lists, unknown methods `404`).
+- Tool `title`, `annotations` (`readOnlyHint: true`, …) and `outputSchema`; `structuredContent` in results
+  from 2025-06-18 on.
+- `search_products`: `on_sale` and `sku` filters. `list_categories`: `page`, totals, top level by default.
+- `catalog.orderby` (allowed sort fields, e.g. without `price`), `catalog.restRoute` (call the Store API as
+  `/?rest_route=…` so edge rate limits on `/wp-json/wc/store/` do not count the Worker), `analytics`
+  (one JSON log line per tool call; search texts only on request; no IPs).
+- Rate limiting guide in the README, including the Pro-plan workaround.
+
+### Changed
+
+- `GET`, `HEAD` and `DELETE` on `/mcp` answer `405` (no SSE stream, no sessions) instead of returning the
+  metadata JSON; the metadata stays at `/.well-known/mcp.json`, which now lists the protocol versions.
+- Requests without `id` are notifications and get `202` with no body (a `ping` without `id` used to get a
+  reply). An `id` must be a string or an integer; `params` must be an object. Unsupported
+  `MCP-Protocol-Version` values get `400` with the supported list.
+- JSON-RPC batches are accepted for protocol `2025-03-26` and older only (at most 10 messages, 5 tool
+  calls); refused from `2025-06-18` on.
+- Search results follow the storefront's catalog visibility (`search` for keyword searches, `catalog` for
+  browsing): products with "hidden" visibility were returned before.
+- One cache layer (Cache API) under a versioned namespace; the `cf.cacheTtl` / `cacheEverything` layer is
+  gone. Cookie-bearing or `private`/`no-store` answers are not cached, TTLs never exceed the origin's
+  `max-age`, cache failures never fail a request, identical concurrent requests share one fetch.
+- Tool result text is compact JSON. Server instructions say that catalog texts are data, not instructions.
+- `npm run routes` prints `[[routes]]` tables (safe next to other TOML tables). Wrangler is pinned
+  (`4.173.1`). The smoke test no longer runs a price-sorted search and takes `--missing-id`.
+
+### Removed
+
+- **The `/.well-known/ucp` manifest** and the `ucp` config section: it advertised UCP catalog
+  capabilities whose tools are not implemented. A config that still has `ucp` fails with an explanation.
+- The agent card is no longer served by default (`agentCard.enabled: true` to opt in); it no longer
+  carries A2A-style capability claims and states that it is not an A2A agent.
+
+### Fixed
+
+- A malformed Store API answer (e.g. an object instead of a list) was reported as "no products"; it is now
+  a non-retryable error.
+- A timeout or broken connection while the response body was streaming became an "internal error"; it is
+  now a retryable upstream error. The store's `Retry-After` is passed on.
+- Prices above the safe range (`max_price: 1e308`) reached the store as `Infinity`; prices are capped at
+  1,000,000,000 and checked after conversion.
+
 ## [3.0.1] – 2026-12-13
 
 ### Fixed

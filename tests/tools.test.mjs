@@ -56,9 +56,10 @@ test('out-of-range and malformed arguments are rejected with a clear message, wi
     [{ per_page: 999 }, /per_page must be between 1 and 20 \(got 999\)/],
     [{ per_page: 'abc' }, /per_page must be an integer/],
     [{ page: 0 }, /page must be between 1 and 250/],
-    [{ orderby: 'random' }, /orderby must be one of: date, price, popularity, title/],
+    [{ orderby: 'random' }, /orderby must be one of: popularity, date, title, price/],
+    [{ max_price: 1e308 }, /max_price must be between 0 and 1000000000/],
     [{ in_stock_only: 'yes' }, /in_stock_only must be true or false/],
-    [{ min_price: -5 }, /min_price must be at least 0/],
+    [{ min_price: -5 }, /min_price must be between 0 and 1000000000 \(got -5\)/],
     [{ colour: 'red' }, /unknown argument "colour"/],
     [{ query: 'x'.repeat(101) }, /query must be at most 100 characters/],
   ];
@@ -216,12 +217,20 @@ test('product summaries are clean', async () => {
   assert.deepEqual(full.attributes, [{ name: 'Colour', terms: ['Grey'] }]);
 });
 
-test('list_categories hides empty and excluded categories, newest counts first', async () => {
-  const { worker } = makeWorker();
-  const r = await callTool(worker, 'list_categories', { search: 'a', parent: 0, per_page: 50 });
-  assert.deepEqual(r.data.categories.map((c) => c.id), [21, 20]);
-  assert.equal(r.data.categories[0].name, 'Tables & Desks');
-  assert.equal(r.data.categories[0].url, 'https://shop.example.com/product-category/tables/', 'fallback URL');
+test('list_categories: top level by default, paginated, hides empty and excluded categories', async () => {
+  const { worker, store } = makeWorker();
+  const top = await callTool(worker, 'list_categories', {});
+  const q = store.storeCalls()[0].url.searchParams;
+  assert.equal(q.get('parent'), '0', 'top-level categories when no search is given');
+  assert.equal(q.get('page'), '1');
+  assert.deepEqual(top.data.categories.map((c) => c.id), [20, 21], 'store order kept for stable paging');
+  assert.equal(top.data.categories[1].name, 'Tables & Desks');
+  assert.equal(top.data.categories[1].url, 'https://shop.example.com/product-category/tables/', 'fallback URL');
+  assert.deepEqual([top.data.page, top.data.per_page, top.data.total, top.data.total_pages], [1, 25, 4, 1]);
+  await callTool(worker, 'list_categories', { search: 'sofa', page: 2, per_page: 50 });
+  const q2 = store.storeCalls()[1].url.searchParams;
+  assert.equal(q2.get('parent'), null, 'a name search covers every level');
+  assert.deepEqual([q2.get('search'), q2.get('page'), q2.get('per_page')], ['sofa', '2', '50']);
 });
 
 test('get_store_info topics come from the config; company is always included', async () => {
