@@ -31,3 +31,14 @@ zone_name = "example.com"
 [[routes]]
 pattern = "shop.example.com/mcp*"
 zone_name = "example.com"
+
+# Catalog copy (catalog.source "feed" – the default – or "store-api"): the scheduled sync and its database.
+# `npm run routes` prints both blocks for your config. Leave them out with catalog.source "live".
+[triggers]
+crons = ["*/30 * * * *"]
+
+# npx wrangler d1 create example-living-catalog-mcp-catalog --location weur
+[[d1_databases]]
+binding = "CATALOG_DB"
+database_name = "example-living-catalog-mcp-catalog"
+database_id = "00000000-0000-0000-0000-000000000000"

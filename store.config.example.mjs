@@ -39,10 +39,35 @@ export default {
     excludeCategoryIds: [15],
     // Leave out products that cannot be bought online (price 0, catalogue-only). Default: true.
     hideUnpurchasable: true,
-    // Sort fields offered to agents. Default: popularity, date, title. Add 'price' only after measuring an
-    // uncached price-sorted Store API query on your store (off-peak, one request): on some stores it runs for
-    // a minute or more, and aborting it at the edge does not stop it at the origin.
-    orderby: ['popularity', 'date', 'title'],
+
+    // Where the tools read the catalog. Default: 'feed'.
+    //  - 'feed':      a copy in Cloudflare D1, built from your product feed (below). Agent traffic never reaches
+    //                 the store; the sync reads a static file and asks the Store API for the category tree only.
+    //  - 'store-api': a copy in D1, built by crawling the Store API on a schedule (no feed needed; more load).
+    //  - 'live':      no copy: every uncached tool call reads the Store API (the 3.x behaviour).
+    source: 'feed',
+    // Your Google Merchant Center or Meta catalog feed (RSS / Atom with the g: namespace). g:id and
+    // g:item_group_id must be the WooCommerce product / variation IDs, as most WooCommerce feed plugins emit them.
+    feed: { url: 'https://shop.example.com/wp-content/uploads/xml-feeds/facebook.xml' },
+    // The D1 copy (sources 'feed' and 'store-api'). Every field is optional.
+    mirror: {
+      // D1 binding name in wrangler.toml.
+      binding: 'CATALOG_DB',
+      // How often the sync runs (cron, see `npm run routes`). For a feed: how often it checks for a new build
+      // (one 8 KB request); the full feed is only downloaded when it has changed.
+      syncMinutes: 30,
+      // Data older than this is not served (tools answer "temporarily unavailable"). Default: 2160 (36 h) for
+      // a feed (feeds are typically rebuilt once or twice a day), max(180, 3 × syncMinutes) for a crawl.
+      // maxAgeMinutes: 2160,
+      // A catalog that shrinks by more than this is only applied when the next sync confirms it.
+      // maxShrinkPercent: 50,
+      // Store API crawl only: products per request (10–100).
+      // pageSize: 100,
+    },
+    // Sort fields offered to agents. Default: feed → date, price, title (a feed has no sales data);
+    // store-api → popularity, date, title, price; live → popularity, date, title (price sorting is opt-in in
+    // live mode: on some stores an uncached price-sorted Store API query runs for a minute or more).
+    // orderby: ['date', 'price', 'title'],
     // Call the Store API as "/?rest_route=/wc/store/v1/…" instead of "/wp-json/wc/store/v1/…". Only needed if
     // you observe the Worker's own requests being counted by an edge rate limit on /wp-json/wc/store/.
     restRoute: false,
@@ -105,16 +130,17 @@ export default {
 
 ## Machine interfaces
 - [MCP server metadata](${siteUrl}/.well-known/mcp.json)
-- [Live read-only MCP endpoint](${siteUrl}/mcp) (POST, JSON-RPC 2.0)
+- [Read-only MCP endpoint](${siteUrl}/mcp) (POST, JSON-RPC 2.0): products, prices and stock from our product feed
 `,
     llmsFullTxt: ({ siteUrl, brand, updated }) => `# ${brand} – AI handbook
 
 Last updated: ${updated}
 Website: ${siteUrl}
 
-## Live catalog (MCP)
+## Catalog (MCP)
 POST ${siteUrl}/mcp (JSON-RPC 2.0, Streamable HTTP). Tools: search_products, get_product_details,
-list_categories, get_store_info.
+list_categories, get_store_info. Products, prices and stock come from our product feed (rebuilt daily);
+every answer carries data_as_of. The final price and availability are shown at checkout.
 `,
   },
 

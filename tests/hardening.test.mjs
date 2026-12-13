@@ -4,10 +4,9 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import exampleConfig from '../store.config.example.mjs';
 import { createStoreApi, cacheTtl, CACHE_NAMESPACE } from '../src/store-api.mjs';
 import { createWorker } from '../src/worker.mjs';
-import { callTool, makeWorker, mockCaches, mockStore, STORE, SITE } from './helpers.mjs';
+import { callTool, makeWorker, mockCaches, mockStore, STORE, SITE, liveConfig } from './helpers.mjs';
 
 test('searches use "search" visibility, browsing uses "catalog" – hidden products never come back', async () => {
   const { worker, store } = makeWorker();
@@ -127,7 +126,7 @@ test('cache policy: namespaced key, never cookies or private answers, never long
   const caches = mockCaches();
   const pending = [];
   const store = mockStore();
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches, log: () => {} });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches, log: () => {} });
   const call = () => worker.fetch(new Request(`${SITE}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_products', arguments: { query: 'sofa' } } }) }), {}, { waitUntil: (p) => pending.push(p) });
   await call();
   await Promise.all(pending);
@@ -140,7 +139,7 @@ test('cache policy: namespaced key, never cookies or private answers, never long
 test('a failing cache never fails the request', async () => {
   const store = mockStore();
   const broken = { default: { match: async () => { throw new Error('cache down'); }, put: async () => { throw new Error('cache down'); } } };
-  const worker = createWorker(exampleConfig, { fetch: store.fetch, caches: broken, log: () => {} });
+  const worker = createWorker(liveConfig, { fetch: store.fetch, caches: broken, log: () => {} });
   const res = await worker.fetch(new Request(`${SITE}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search_products', arguments: {} } }) }), {}, { waitUntil() {} });
   assert.equal((await res.json()).result.isError, false);
 });

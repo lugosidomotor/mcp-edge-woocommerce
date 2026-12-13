@@ -125,6 +125,7 @@ export function createMcpHandler(cfg, tools, logEvent = () => {}) {
         protocol: version,
         ...(trace.cache ? { cache: trace.cache } : {}),
         ...(trace.upstreamMs !== undefined ? { upstream_ms: trace.upstreamMs } : {}),
+        ...(trace.source ? { source: trace.source, db_ms: trace.dbMs } : {}),
         ...extra,
       });
       return { result };

@@ -1,11 +1,13 @@
 /**
- * The read-only MCP tools. Each tool makes at most one upstream Store API request.
+ * The read-only MCP tools. Each tool makes at most one upstream Store API request, or, with the catalog
+ * mirror enabled (catalog.mirror), reads only the D1 copy of the catalog and never contacts the store.
  *
  * A tool either returns data or throws:
  *  - ToolError     – the request cannot be answered as asked (bad input, not found); never retryable
  *  - UpstreamError – the store failed; `retryable` tells whether trying again can help
  * The MCP layer turns both into `isError: true` results.
  */
+import { searchTerms } from './mirror.mjs';
 import { unexpected, UpstreamError } from './store-api.mjs';
 
 export class ToolError extends Error {
@@ -22,9 +24,9 @@ export const CATEGORIES_PER_PAGE_MAX = 50;
 export const CATEGORIES_PER_PAGE_DEFAULT = 25;
 export const PRICE_MAX = 1_000_000_000;
 
-const SUMMARY_FIELDS = ['id', 'name', 'slug', 'sku', 'permalink', 'prices', 'on_sale', 'is_in_stock', 'is_purchasable', 'short_description', 'categories', 'images.0.src'];
-const DETAIL_FIELDS = [...SUMMARY_FIELDS, 'description', 'attributes', 'images.1.src', 'images.2.src', 'images.3.src', 'images.4.src'];
-const CATEGORY_FIELDS = ['id', 'name', 'slug', 'parent', 'count', 'permalink'];
+export const SUMMARY_FIELDS = ['id', 'name', 'slug', 'sku', 'permalink', 'prices', 'on_sale', 'is_in_stock', 'is_purchasable', 'short_description', 'categories', 'images.0.src'];
+export const DETAIL_FIELDS = [...SUMMARY_FIELDS, 'description', 'attributes', 'images.1.src', 'images.2.src', 'images.3.src', 'images.4.src'];
+export const CATEGORY_FIELDS = ['id', 'name', 'slug', 'parent', 'count', 'permalink'];
 
 /** Every tool only reads public catalog data. */
 export const READ_ONLY = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
@@ -110,7 +112,7 @@ export function isPurchasable(product, prices) {
   return prices.price > 0 || (prices.price_range ? prices.price_range.max > 0 : false);
 }
 
-function formatSummary(p, cfg) {
+export function formatSummary(p, cfg) {
   if (typeof p.name !== 'string') {
     throw new Error(`product ${p.id} has no name`);
   }
@@ -131,12 +133,23 @@ function formatSummary(p, cfg) {
   };
 }
 
-function formatFull(p, cfg) {
+export function formatFull(p, cfg) {
   return {
     ...formatSummary(p, cfg),
     description: stripHtml(p.description).slice(0, 2400),
     attributes: (Array.isArray(p.attributes) ? p.attributes : []).map((a) => ({ name: String(a?.name ?? ''), terms: (Array.isArray(a?.terms) ? a.terms : []).map((t) => String(t?.name ?? '')) })),
     images: (Array.isArray(p.images) ? p.images : []).slice(0, 5).map((img) => img?.src).filter((src) => typeof src === 'string'),
+  };
+}
+
+export function formatCategory(c, cfg) {
+  return {
+    id: c.id,
+    name: stripHtml(c.name),
+    slug: String(c.slug ?? ''),
+    parent: Number.isInteger(c.parent) ? c.parent : 0,
+    count: Number.isInteger(c.count) ? c.count : 0,
+    url: typeof c.permalink === 'string' && c.permalink ? c.permalink : `${cfg.siteUrl}/product-category/${c.slug}/`,
   };
 }
 
@@ -163,6 +176,10 @@ const PRODUCT_PROPERTIES = {
   categories: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'name', 'slug'] } },
   image: { type: ['string', 'null'] },
 };
+const DATA_AS_OF = {
+  type: 'string',
+  description: 'Catalog mirror only: when this copy of the catalog was last synchronized with the store (ISO 8601). Prices and stock may have changed since.',
+};
 const PRODUCT_REQUIRED = ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'purchasable', 'short_description', 'categories', 'image'];
 
 const SEARCH_OUTPUT = {
@@ -175,6 +192,7 @@ const SEARCH_OUTPUT = {
     returned: { type: 'integer' },
     excluded_unpurchasable: { type: 'integer', description: 'Products on this page dropped because they cannot be bought online.' },
     note: { type: 'string' },
+    data_as_of: DATA_AS_OF,
     products: { type: 'array', items: { type: 'object', properties: PRODUCT_PROPERTIES, required: PRODUCT_REQUIRED } },
   },
   required: ['total_matches', 'page', 'per_page', 'total_pages', 'returned', 'products'],
@@ -186,6 +204,25 @@ const DETAIL_OUTPUT = {
     description: { type: 'string' },
     attributes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, terms: { type: 'array', items: { type: 'string' } } }, required: ['name', 'terms'] } },
     images: { type: 'array', items: { type: 'string' } },
+    variants: {
+      type: 'array',
+      description: 'Feed copy only: the purchasable variants (size, colour…) with their own price and stock.',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer' },
+          name: { type: 'string' },
+          url: { type: ['string', 'null'] },
+          price: NUM_OR_NULL,
+          regular_price: NUM_OR_NULL,
+          in_stock: { type: 'boolean' },
+          attributes: { type: 'object', additionalProperties: { type: 'string' } },
+          image: { type: ['string', 'null'] },
+        },
+        required: ['id', 'name', 'price', 'in_stock'],
+      },
+    },
+    data_as_of: DATA_AS_OF,
   },
   required: [...PRODUCT_REQUIRED, 'description', 'attributes', 'images'],
 };
@@ -197,6 +234,7 @@ const CATEGORIES_OUTPUT = {
     per_page: { type: 'integer' },
     total: { ...INT_OR_NULL, description: 'Non-empty categories matching the filters, counted by the store.' },
     total_pages: INT_OR_NULL,
+    data_as_of: DATA_AS_OF,
     categories: {
       type: 'array',
       items: {
@@ -221,9 +259,10 @@ const transform = (check, normalize) => (raw) => {
 };
 
 /**
- * Builds the tool list for a normalized config. `api` is the Store API client.
+ * Builds the tool list for a normalized config. `api` is the Store API client; `mirror` the D1 reader
+ * (createMirror), used instead of `api` when catalog.mirror is enabled.
  */
-export function buildTools(cfg, api) {
+export function buildTools(cfg, api, mirror = null) {
   const { brand } = cfg;
   const ex = cfg.examples;
   const money = cfg.currency.code;
@@ -237,21 +276,37 @@ export function buildTools(cfg, api) {
   };
   const describe = (name, fallback) => cfg.tools[name]?.description ?? fallback;
   const hiddenCategories = new Set(cfg.catalog.excludeCategoryIds);
+  const fromMirror = cfg.catalog.mirror.enabled;
+  if (fromMirror && !mirror) {
+    throw new Error('catalog.mirror is enabled but no mirror reader was given');
+  }
+  const copyNote = cfg.catalog.copyNote;
+  /** Times a mirror read for the usage log. */
+  const timed = async (trace, read) => {
+    const started = Date.now();
+    try {
+      return await read();
+    } finally {
+      if (trace) {
+        trace.source = 'mirror';
+        trace.dbMs = Date.now() - started;
+      }
+    }
+  };
+  const categoryRef = (value) => {
+    if (/^\d+$/.test(value)) {
+      return { id: Number(value) };
+    }
+    const slug = sanitizeSlug(value);
+    if (!slug) {
+      throw new ToolError(`category "${value}" is not a category ID or slug.`);
+    }
+    return { slug };
+  };
   const summaries = transform(expectProductList, (list) => list.map((p) => formatSummary(p, cfg)));
   const fullList = transform(expectProductList, (list) => list.map((p) => formatFull(p, cfg)));
   const oneProduct = transform(expectProduct, (p) => formatFull(p, cfg));
-  const categoryList = transform(expectCategoryList, (list) =>
-    list
-      .filter((c) => c.count > 0 && !hiddenCategories.has(c.id))
-      .map((c) => ({
-        id: c.id,
-        name: stripHtml(c.name),
-        slug: String(c.slug ?? ''),
-        parent: Number.isInteger(c.parent) ? c.parent : 0,
-        count: Number.isInteger(c.count) ? c.count : 0,
-        url: typeof c.permalink === 'string' && c.permalink ? c.permalink : `${cfg.siteUrl}/product-category/${c.slug}/`,
-      })),
-  );
+  const categoryList = transform(expectCategoryList, (list) => list.filter((c) => c.count > 0 && !hiddenCategories.has(c.id)).map((c) => formatCategory(c, cfg)));
   const tools = [];
 
   tools.push({
@@ -259,7 +314,8 @@ export function buildTools(cfg, api) {
     title: 'Search products',
     description: describe(
       'search_products',
-      `Search the live ${brand} catalog (WooCommerce Store API). Returns product ID, name, price in ${money}, sale price, stock status, purchasability, short description, categories, image and URL.` +
+      (fromMirror ? `Search the ${brand} catalog (${copyNote}; data_as_of tells when the data was produced).` : `Search the live ${brand} catalog (WooCommerce Store API).`) +
+        ` Returns product ID, name, price in ${money}, sale price, stock status, purchasability, short description, categories, image and URL.` +
         (cfg.catalog.hideUnpurchasable ? ' Products that cannot be bought online (no price, catalogue-only) are left out.' : ''),
     ),
     annotations: { title: 'Search products', ...READ_ONLY },
@@ -295,6 +351,39 @@ export function buildTools(cfg, api) {
       }
       const perPage = a.per_page ?? SEARCH_PER_PAGE_DEFAULT;
       const page = a.page ?? 1;
+      const sort = a.orderby ?? (orderby.includes('popularity') ? 'popularity' : orderby[0]);
+      const order = a.order ?? (sort === 'price' || sort === 'title' ? 'asc' : 'desc');
+      if (fromMirror) {
+        const category = a.category ? categoryRef(a.category) : undefined;
+        const skus = a.sku ? a.sku.split(',') : undefined;
+        if (skus && skus.length > 1) {
+          skus.push(a.sku); // like the Store API: the whole string is tried as one SKU too
+        }
+        const r = await timed(trace, () =>
+          mirror.searchProducts(ctx, {
+            terms: a.query ? searchTerms(a.query) : [],
+            searchMode: Boolean(a.query),
+            category,
+            skus,
+            minPrice: a.min_price !== undefined ? toMinorUnits(a.min_price, 'min_price') : undefined,
+            maxPrice: a.max_price !== undefined ? toMinorUnits(a.max_price, 'max_price') : undefined,
+            inStockOnly: a.in_stock_only === true,
+            onSale: a.on_sale,
+            purchasableOnly: cfg.catalog.hideUnpurchasable,
+            nameFirst: a.orderby === undefined,
+            sort,
+            order,
+            limit: perPage,
+            offset: (page - 1) * perPage,
+          }),
+        );
+        const totalPages = Math.ceil(r.total / perPage);
+        const result = { total_matches: r.total, page, per_page: perPage, total_pages: totalPages, returned: r.products.length, data_as_of: r.asOf, products: r.products };
+        if (page > totalPages) {
+          result.note = totalPages === 0 ? 'No products match these filters.' : `Page ${page} is past the last page (${totalPages}).`;
+        }
+        return result;
+      }
       const params = new URLSearchParams({ per_page: String(perPage), page: String(page) });
       if (a.query) {
         params.set('search', a.query);
@@ -325,9 +414,8 @@ export function buildTools(cfg, api) {
       if (a.on_sale !== undefined) {
         params.set('on_sale', String(a.on_sale));
       }
-      const sort = a.orderby ?? (orderby.includes('popularity') ? 'popularity' : orderby[0]);
       params.set('orderby', sort);
-      params.set('order', a.order ?? (sort === 'price' || sort === 'title' ? 'asc' : 'desc'));
+      params.set('order', order);
       // Same visibility as the storefront: searches show "search" products, browsing shows "catalog" ones.
       // Without it the Store API also returns products whose catalog visibility is "hidden".
       params.set('catalog_visibility', a.query ? 'search' : 'catalog');
@@ -353,7 +441,12 @@ export function buildTools(cfg, api) {
   tools.push({
     name: 'get_product_details',
     title: 'Product details',
-    description: describe('get_product_details', `Fetch full live details of a single ${brand} product by numeric WooCommerce product ID or URL slug. Give either id or slug (id wins if both are given).`),
+    description: describe(
+      'get_product_details',
+      fromMirror
+        ? `Fetch full details of a single ${brand} product (${copyNote}) by numeric WooCommerce product ID, variant ID or URL slug${cfg.catalog.source === 'feed' ? ', including its variants with their own prices and stock' : ''}. Give either id or slug (id wins if both are given).`
+        : `Fetch full live details of a single ${brand} product by numeric WooCommerce product ID or URL slug. Give either id or slug (id wins if both are given).`,
+    ),
     annotations: { title: 'Product details', ...READ_ONLY },
     inputSchema: {
       type: 'object',
@@ -365,6 +458,25 @@ export function buildTools(cfg, api) {
     },
     outputSchema: DETAIL_OUTPUT,
     async run(a, ctx, trace) {
+      if (fromMirror) {
+        let lookup;
+        if (a.id !== undefined) {
+          lookup = { id: a.id };
+        } else if (a.slug) {
+          const slug = sanitizeSlug(a.slug);
+          if (!slug) {
+            throw new ToolError(`"${a.slug}" is not a valid product slug.`);
+          }
+          lookup = { slug };
+        } else {
+          throw new ToolError("Provide either a numeric 'id' or a product 'slug'.");
+        }
+        const r = await timed(trace, () => mirror.productDetails(ctx, lookup));
+        if (!r.product) {
+          throw new ToolError(lookup.id !== undefined ? `No product found with id ${lookup.id}.` : `No product found with slug "${lookup.slug}".`);
+        }
+        return { ...r.product, data_as_of: r.asOf };
+      }
       const fields = `_fields=${DETAIL_FIELDS.join(',')}`;
       if (a.id !== undefined) {
         try {
@@ -397,7 +509,7 @@ export function buildTools(cfg, api) {
     title: 'List categories',
     description: describe(
       'list_categories',
-      `List active ${brand} ${cfg.catalog.description} categories with live product counts and URLs. Without filters it lists the top-level categories; pass parent to go one level down, search to find a category by name at any level, and page to walk through long lists.`,
+      `List active ${brand} ${cfg.catalog.description} categories with ${fromMirror ? 'product counts (products in the catalog, including subcategories)' : 'live product counts'} and URLs. Without filters it lists the top-level categories; pass parent to go one level down, search to find a category by name at any level, and page to walk through long lists.`,
     ),
     annotations: { title: 'List categories', ...READ_ONLY },
     inputSchema: {
@@ -414,11 +526,17 @@ export function buildTools(cfg, api) {
     async run(a, ctx, trace) {
       const perPage = a.per_page ?? CATEGORIES_PER_PAGE_DEFAULT;
       const page = a.page ?? 1;
+      const parent = a.parent ?? (a.search ? undefined : 0);
+      if (fromMirror) {
+        const r = await timed(trace, () =>
+          mirror.listCategories(ctx, { search: a.search, parent, excludeIds: cfg.catalog.excludeCategoryIds, limit: perPage, offset: (page - 1) * perPage }),
+        );
+        return { count: r.categories.length, page, per_page: perPage, total: r.total, total_pages: Math.ceil(r.total / perPage), data_as_of: r.asOf, categories: r.categories };
+      }
       const params = new URLSearchParams({ per_page: String(perPage), page: String(page), hide_empty: 'true' });
       if (a.search) {
         params.set('search', a.search);
       }
-      const parent = a.parent ?? (a.search ? undefined : 0);
       if (parent !== undefined) {
         params.set('parent', String(parent));
       }

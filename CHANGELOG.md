@@ -1,5 +1,48 @@
 # Changelog
 
+## [4.0.0] – 2026-12-13
+
+Agents no longer reach the shop. The tools read a copy of the catalog in Cloudflare D1, built from the
+product feed the store already publishes for Google or Meta.
+
+### Breaking
+
+- **New default `catalog.source: 'feed'`**: the config must name the feed (`catalog.feed.url`), and the
+  Worker needs a D1 binding and a cron trigger (`npm run routes` prints both). `catalog.source: 'live'`
+  keeps the 3.x behaviour unchanged.
+
+### Added
+
+- **Catalog mirror in D1** (`src/mirror.mjs`), read by `search_products`, `get_product_details` and
+  `list_categories`; every answer carries `data_as_of`. Data older than `catalog.mirror.maxAgeMinutes`
+  (default 36 h for a feed) is not served: agents get a retryable "out of date" error instead.
+- **Feed source** (`src/feed.mjs`): Google Merchant / Meta RSS or Atom feeds. An 8 KB Range request per
+  sync detects a new build (`lastBuildDate`); the whole feed is only downloaded then, parsed as it streams in.
+  Variations are grouped into their parent product (name recovered from the variant titles, price range,
+  stock), and `get_product_details` returns the **variants** with their own price, stock and attributes; a
+  variant ID finds its product. Categories: one light Store API request for the tree; products are matched
+  by their category path, then by the category slugs in their URL, then by a unique name.
+- **Store API crawl source** (`catalog.source: 'store-api'`) for stores without a feed: products in
+  WooCommerce's popularity order (deterministic paging), visibility from totals, newest-product ranking.
+- **Scheduled sync** (`src/sync.mjs`): requests one after another with a pause, 8-minute budget, lease in
+  D1, only changed rows written (hash per row; rows travel as one JSON parameter per statement), deletions
+  only after a complete read without malformed items, shrink guard (a catalog shrinking by more than 50 %
+  is applied only when the next sync confirms it), previous category tree kept when the store is busy. One
+  `catalog_sync` log line per run. Optional `SYNC_KEY` secret, sent as `X-MCP-Edge-Sync` for a WAF skip
+  rule.
+- Search over the copy: every word, case-, accent- and dash-insensitive, in names, variant names, SKUs /
+  GTINs and variant attributes; products whose own name matches first by default; exact totals; price
+  sorting at no cost to the shop.
+- README: how the copy works, with diagrams (architecture, sync sequence, variant grouping, freshness),
+  feed requirements, Cloudflare rules, upgrading from 3.x.
+
+### Changed
+
+- `list_categories` counts in mirror mode: browsable products in the copy, subcategories included.
+- Tool, discovery and agent-card texts no longer say "live" for a copy.
+- Default sort fields depend on the source (feed: date, price, title).
+- Usage log lines carry `source: "mirror"` and `db_ms` for mirror reads.
+
 ## [3.2.0] – 2026-12-13
 
 Origin protection first: the shop matters more than the MCP endpoint. Follows a second external review.

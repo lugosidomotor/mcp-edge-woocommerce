@@ -6,6 +6,9 @@ import exampleConfig from '../store.config.example.mjs';
 import { createWorker } from '../src/worker.mjs';
 
 export const SITE = 'https://shop.example.com';
+
+/** The example config in live mode (every tool call reads the Store API): the 3.x behaviour under test. */
+export const liveConfig = { ...exampleConfig, catalog: { ...exampleConfig.catalog, source: 'live', mirror: undefined } };
 export const STORE = `${SITE}/wp-json/wc/store/v1`;
 
 export function product(id, name, priceMinor, extra = {}) {
@@ -46,15 +49,42 @@ export const CATEGORIES = [
 
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 
+// Product visibility terms, as WooCommerce stores them: "catalog" products are excluded from search, "search"
+// products from the catalog, "hidden" ones from both.
+const EXCLUDED_FROM = { visible: [], catalog: ['search'], search: ['catalog'], hidden: ['catalog', 'search'] };
+const excluded = (p, where) => EXCLUDED_FROM[p.visibility ?? 'visible'].includes(where);
+
 /**
+ * Store API double. Orders by popularity (total_sales, then id) or date only when the fixtures carry those
+ * fields; filters by catalog_visibility like the Store API (NOT IN / AND on the visibility terms). Answers
+ * the "/?rest_route=/wc/store/v1/…" form too. `stats.maxInFlight` tells whether requests overlapped.
+ *
  * @param {object} [opts]
  * @param {(url: URL) => Response|Promise<Response>|undefined} [opts.override]  answer some requests differently
  */
 export function mockStore({ products = CATALOG, categories = CATEGORIES, override } = {}) {
   const calls = [];
+  let inFlight = 0;
+  const stats = { maxInFlight: 0 };
   const fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url);
     calls.push({ url, init });
+    inFlight++;
+    stats.maxInFlight = Math.max(stats.maxInFlight, inFlight);
+    try {
+      await Promise.resolve();
+      return await answer(url);
+    } finally {
+      inFlight--;
+    }
+  };
+  const answer = async (requested) => {
+    let url = requested;
+    const route = requested.searchParams.get('rest_route');
+    if (requested.pathname === '/' && route?.startsWith('/wc/store/v1')) {
+      url = new URL(`${STORE}${route.slice('/wc/store/v1'.length)}`);
+      requested.searchParams.forEach((value, key) => key !== 'rest_route' && url.searchParams.append(key, value));
+    }
     if (!url.href.startsWith(STORE)) {
       return new Response(`origin:${url.pathname}`, { status: 200 });
     }
@@ -81,6 +111,18 @@ export function mockStore({ products = CATALOG, categories = CATEGORIES, overrid
       if (q.get('stock_status') === 'instock') {
         list = list.filter((p) => p.is_in_stock);
       }
+      const visibility = q.get('catalog_visibility');
+      if (visibility === 'catalog' || visibility === 'search') {
+        list = list.filter((p) => !excluded(p, visibility));
+      } else if (visibility === 'hidden') {
+        list = list.filter((p) => excluded(p, 'catalog') && excluded(p, 'search'));
+      }
+      if (q.get('orderby') === 'popularity' && list.some((p) => p.total_sales !== undefined)) {
+        list = [...list].sort((a, b) => (b.total_sales ?? 0) - (a.total_sales ?? 0) || b.id - a.id);
+      }
+      if (q.get('orderby') === 'date' && list.some((p) => p.date !== undefined)) {
+        list = [...list].sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')) || b.id - a.id);
+      }
       if (q.get('orderby') === 'price') {
         list = [...list].sort((a, b) => (Number(a.prices.price) - Number(b.prices.price)) * (q.get('order') === 'desc' ? -1 : 1));
       }
@@ -95,13 +137,13 @@ export function mockStore({ products = CATALOG, categories = CATEGORIES, overrid
       return found ? json(found) : json({ code: 'woocommerce_rest_product_invalid_id', message: 'Invalid ID.', data: { status: 404 } }, 404);
     }
     if (path === '/products/categories') {
-      const perPage = Number(q.get('per_page') || 10);
+      const perPage = Number(q.get('per_page') || categories.length || 1); // like WP_Term_Query: no per_page = all
       const page = Number(q.get('page') || 1);
       return json(categories.slice((page - 1) * perPage, page * perPage), 200, { 'X-WP-Total': String(categories.length), 'X-WP-TotalPages': String(Math.ceil(categories.length / perPage)) });
     }
     return json({ code: 'rest_no_route', message: 'No route was found matching the URL and request method.' }, 404);
   };
-  return { fetch, calls, storeCalls: () => calls.filter((c) => c.url.href.startsWith(STORE)) };
+  return { fetch, calls, stats, storeCalls: () => calls.filter((c) => c.url.href.startsWith(STORE)) };
 }
 
 export function mockCaches() {
@@ -123,7 +165,8 @@ export function mockCaches() {
 export function makeWorker(configOverrides = {}, storeOpts = {}, deps = {}) {
   const store = mockStore(storeOpts);
   const logs = [];
-  const worker = createWorker({ ...exampleConfig, ...configOverrides }, { fetch: store.fetch, caches: null, log: (line) => logs.push(JSON.parse(line)), ...deps });
+  const config = { ...liveConfig, ...configOverrides, catalog: { ...liveConfig.catalog, ...configOverrides.catalog } };
+  const worker = createWorker(config, { fetch: store.fetch, caches: null, log: (line) => logs.push(JSON.parse(line)), ...deps });
   return { worker, store, logs };
 }
 

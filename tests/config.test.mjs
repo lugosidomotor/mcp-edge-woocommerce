@@ -9,7 +9,9 @@ test('the example config is valid and gets sensible defaults', () => {
   assert.equal(cfg.siteUrl, 'https://shop.example.com');
   assert.deepEqual([...cfg.allowedOrigins], ['https://shop.example.com', 'https://www.shop.example.com']);
   assert.equal(cfg.catalog.hideUnpurchasable, true);
-  const minimal = normalizeConfig({ siteUrl: 'https://www.bolt.hu/', brand: 'Bútor Bolt', currency: { code: 'HUF', minorUnit: 0 } });
+  assert.equal(cfg.catalog.source, 'feed', 'the D1 copy of the product feed is the default');
+  assert.deepEqual(cfg.catalog.orderby, ['date', 'price', 'title']);
+  const minimal = normalizeConfig({ siteUrl: 'https://www.bolt.hu/', brand: 'Bútor Bolt', currency: { code: 'HUF', minorUnit: 0 }, catalog: { source: 'live' } });
   assert.equal(minimal.siteUrl, 'https://www.bolt.hu', 'trailing slash removed');
   assert.deepEqual([...minimal.allowedOrigins], ['https://www.bolt.hu', 'https://bolt.hu']);
   assert.equal(minimal.server.name, 'butor-bolt-catalog-mcp', 'accents removed from the generated name');
@@ -21,7 +23,8 @@ test('config errors are collected and reported together', () => {
     () => normalizeConfig({ siteUrl: 'http://shop.example.com/path', currency: { code: 'eur', minorUnit: 7 }, securityTxt: { contact: 'me', expires: 'soon' }, ucp: {} }),
     (error) => {
       assert.ok(error instanceof ConfigError);
-      assert.equal(error.errors.length, 7);
+      assert.equal(error.errors.length, 8);
+      assert.match(error.message, /catalog\.feed\.url is required for catalog\.source 'feed'/);
       assert.match(error.message, /siteUrl must be an https origin/);
       assert.match(error.message, /brand is required/);
       assert.match(error.message, /currency\.minorUnit/);

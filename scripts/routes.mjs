@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 /**
- * Validates a store config and prints the Worker routes it needs.
+ * Validates a store config and prints the wrangler.toml blocks it needs: the routes, and for a catalog copy
+ * (sources feed / store-api) the cron trigger and the D1 binding.
  *
  *   node scripts/routes.mjs [--config store.config.mjs] [--zone example.com]
  *
- * Paste the printed block into wrangler.toml. Bind the Worker to these routes only: it never needs to
+ * Paste the printed blocks into wrangler.toml. Bind the Worker to these routes only: it never needs to
  * see storefront, cart, checkout or admin traffic. Each pattern ends with "*" so that URLs with a query
  * string (?utm_source=…) still reach the Worker.
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { routePatterns } from '../src/worker.mjs';
-import { normalizeConfig } from '../src/config.mjs';
+import { normalizeConfig, syncCron } from '../src/config.mjs';
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -44,6 +45,14 @@ const expires = cfg.securityTxt ? Date.parse(cfg.securityTxt.expires) : null;
 console.log(`# ${cfg.brand} – ${patterns.length} routes on ${host} (zone ${zone})`);
 for (const pattern of patterns) {
   console.log(`\n[[routes]]\npattern = "${pattern}"\nzone_name = "${zone}"`);
+}
+const { mirror, source } = cfg.catalog;
+if (mirror.enabled) {
+  const name = `${cfg.server.name}-catalog`;
+  console.log(`\n# Catalog copy (source "${source}"): sync every ${mirror.syncMinutes} minutes.`);
+  console.log(`[triggers]\ncrons = ["${syncCron(mirror.syncMinutes)}"]`);
+  console.log(`\n# Create the database once: npx wrangler d1 create ${name} --location weur  (pick the location nearest your shop)`);
+  console.log(`[[d1_databases]]\nbinding = "${mirror.binding}"\ndatabase_name = "${name}"\ndatabase_id = "<the id printed by wrangler d1 create>"`);
 }
 if (expires !== null && expires - Date.now() < 30 * 86400e3) {
   console.warn(`\nWarning: securityTxt.expires (${cfg.securityTxt.expires}) is less than 30 days away – move it forward.`);
