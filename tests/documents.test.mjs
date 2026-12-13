@@ -10,7 +10,8 @@ import { makeWorker, SITE } from './helpers.mjs';
 const get = async (worker, path, init) => worker.fetch(new Request(`${SITE}${path}`, init), {}, {});
 
 test('the served routes follow the config', () => {
-  assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/mcp.json', '/mcp', '/mcp/']);
+  assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/ucp', '/.well-known/mcp.json', '/mcp', '/mcp/', '/ucp/mcp', '/ucp/mcp/']);
+  assert.ok(!listRoutes({ ...exampleConfig, ucp: { enabled: false } }).includes('/.well-known/ucp'), 'UCP can be switched off');
   const bare = { siteUrl: SITE, brand: 'Bare', currency: { code: 'EUR', minorUnit: 2 }, catalog: { source: 'live' } };
   assert.deepEqual(listRoutes(bare), ['/.well-known/mcp.json', '/mcp', '/mcp/']);
   const withCard = { ...exampleConfig, agentCard: { enabled: true } };
@@ -23,8 +24,10 @@ test('route patterns end with a wildcard so query strings still match', () => {
     'shop.example.com/llms.txt*',
     'shop.example.com/llms-full.txt*',
     'shop.example.com/.well-known/security.txt*',
+    'shop.example.com/.well-known/ucp*',
     'shop.example.com/.well-known/mcp.json*',
     'shop.example.com/mcp*',
+    'shop.example.com/ucp/mcp*',
   ]);
   assert.equal(routePatterns(exampleConfig, 'www.example.org')[0], 'www.example.org/llms.txt*');
   const inExample = [...readFileSync(new URL('../wrangler.example.toml', import.meta.url), 'utf8').matchAll(/pattern = "([^"]+)"/g)].map((m) => m[1]);

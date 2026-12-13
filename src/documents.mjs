@@ -9,6 +9,7 @@
  * What these documents claim must match what the server does. The UCP manifest of earlier versions was
  * removed because the UCP catalog tools are not implemented.
  */
+import { CAP_LOOKUP, CAP_SEARCH, ucpProfile } from './ucp.mjs';
 import { SUPPORTED_VERSIONS } from './mcp.mjs';
 import { VERSION } from './version.mjs';
 
@@ -60,6 +61,10 @@ export function buildDocuments(cfg, tools) {
     tools: tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: true })),
     documentation: has.llms ? `${site}/llms.txt` : `${site}/.well-known/mcp.json`,
   };
+  if (cfg.ucp.enabled) {
+    discovery.ucp = { profile: `${site}/.well-known/ucp`, endpoint: `${site}/ucp/mcp`, capabilities: [CAP_SEARCH, CAP_LOOKUP] };
+    routes.set('/.well-known/ucp', { body: JSON.stringify(ucpProfile(cfg), null, 2), contentType: JSON_TYPE });
+  }
   routes.set('/.well-known/mcp.json', { body: JSON.stringify(discovery, null, 2), contentType: JSON_TYPE });
 
   const ac = cfg.agentCard;

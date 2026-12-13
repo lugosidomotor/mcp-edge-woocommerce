@@ -24,6 +24,7 @@ export const MAX_REQUEST_BYTES = 16 * 1024;
 export const MODERN_VERSIONS = ['2026-07-28'];
 export const LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const SUPPORTED_VERSIONS = [...MODERN_VERSIONS, ...LEGACY_VERSIONS];
+export const MAX_RESULT_CHARS = 512 * 1024; // a tool result larger than this is refused (never truncated silently)
 const ASSUMED_VERSION = '2025-03-26'; // when a legacy request has no MCP-Protocol-Version header
 const BATCH_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 export const MAX_BATCH = 10;
@@ -136,7 +137,11 @@ export function createMcpHandler(cfg, tools, logEvent = () => {}) {
     }
     try {
       const data = await tool.run(checked.value, ctx, trace);
-      return finish(toolResult(JSON.stringify(data), data, false, version, modern), 'ok', { args: checked.value, returned: data?.returned ?? data?.count });
+      const text = JSON.stringify(data);
+      if (text.length > MAX_RESULT_CHARS) {
+        return finish(toolResult(`The result of ${name} is too large (${Math.round(text.length / 1024)} KB); ask for fewer products, variants or a smaller page.`, undefined, true, version, modern), 'result_too_large');
+      }
+      return finish(toolResult(text, data, false, version, modern), 'ok', { args: checked.value, returned: data?.returned ?? data?.count ?? data?.products?.length });
     } catch (error) {
       if (error instanceof ToolError) {
         return finish(toolResult(error.message, undefined, true, version, modern), 'tool_error', { args: checked.value });

@@ -1,7 +1,7 @@
 {
   "name": "mcp-edge-woocommerce",
-  "version": "4.0.0",
-  "description": "Read-only MCP server and AI discovery files (llms.txt, mcp.json) for any WooCommerce store, as a Cloudflare Worker on a few narrow routes. Agents read a D1 copy of the catalog built from the store's product feed, so they never load the shop. No plugin, zero dependencies.",
+  "version": "4.1.0",
+  "description": "Read-only MCP server and AI discovery files (llms.txt, mcp.json) for any WooCommerce store, as a Cloudflare Worker on a few narrow routes. Agents read a D1 copy of the catalog built from the store's product feed (variant-level filters, facets, similar products, price history, optional search by meaning, UCP catalog), so they never load the shop. No plugin, zero dependencies.",
   "type": "module",
   "private": true,
   "license": "MIT",

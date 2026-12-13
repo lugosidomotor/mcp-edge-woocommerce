@@ -53,6 +53,11 @@ if (mirror.enabled) {
   console.log(`[triggers]\ncrons = ["${syncCron(mirror.syncMinutes)}"]`);
   console.log(`\n# Create the database once: npx wrangler d1 create ${name} --location weur  (pick the location nearest your shop)`);
   console.log(`[[d1_databases]]\nbinding = "${mirror.binding}"\ndatabase_name = "${name}"\ndatabase_id = "<the id printed by wrangler d1 create>"`);
+  if (cfg.semantic.enabled) {
+    console.log(`\n# Search by meaning. Create the index once: npx wrangler vectorize create ${cfg.server.name}-vectors --dimensions=1024 --metric=cosine`);
+    console.log(`[ai]\nbinding = "${cfg.semantic.aiBinding}"\n\n[[vectorize]]\nbinding = "${cfg.semantic.indexBinding}"\nindex_name = "${cfg.server.name}-vectors"`);
+  }
+  console.log('\n# Secrets: npx wrangler secret put SYNC_KEY (optional, WAF skip header) · npx wrangler secret put ADMIN_KEY (POST /mcp/sync, GET /mcp/status)');
 }
 if (expires !== null && expires - Date.now() < 30 * 86400e3) {
   console.warn(`\nWarning: securityTxt.expires (${cfg.securityTxt.expires}) is less than 30 days away – move it forward.`);

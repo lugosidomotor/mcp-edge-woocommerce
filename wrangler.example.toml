@@ -24,12 +24,21 @@ zone_name = "example.com"
 pattern = "shop.example.com/.well-known/security.txt*"
 zone_name = "example.com"
 
+# UCP business profile and endpoint (catalog search + lookup); leave both out with ucp: { enabled: false }.
+[[routes]]
+pattern = "shop.example.com/.well-known/ucp*"
+zone_name = "example.com"
+
 [[routes]]
 pattern = "shop.example.com/.well-known/mcp.json*"
 zone_name = "example.com"
 
 [[routes]]
 pattern = "shop.example.com/mcp*"
+zone_name = "example.com"
+
+[[routes]]
+pattern = "shop.example.com/ucp/mcp*"
 zone_name = "example.com"
 
 # Catalog copy (catalog.source "feed" – the default – or "store-api"): the scheduled sync and its database.
@@ -42,3 +51,15 @@ crons = ["*/30 * * * *"]
 binding = "CATALOG_DB"
 database_name = "example-living-catalog-mcp-catalog"
 database_id = "00000000-0000-0000-0000-000000000000"
+
+# Optional search by meaning (catalog.semantic): Workers AI + a Vectorize index (1024 dimensions for bge-m3).
+# npx wrangler vectorize create example-living-catalog-mcp-vectors --dimensions=1024 --metric=cosine
+# [ai]
+# binding = "AI"
+#
+# [[vectorize]]
+# binding = "CATALOG_VECTORS"
+# index_name = "example-living-catalog-mcp-vectors"
+
+# Secrets (never in this file): npx wrangler secret put SYNC_KEY   (optional WAF skip header for the sync)
+#                                npx wrangler secret put ADMIN_KEY  (enables POST /mcp/sync and GET /mcp/status)

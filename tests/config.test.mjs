@@ -20,7 +20,7 @@ test('the example config is valid and gets sensible defaults', () => {
 
 test('config errors are collected and reported together', () => {
   assert.throws(
-    () => normalizeConfig({ siteUrl: 'http://shop.example.com/path', currency: { code: 'eur', minorUnit: 7 }, securityTxt: { contact: 'me', expires: 'soon' }, ucp: {} }),
+    () => normalizeConfig({ siteUrl: 'http://shop.example.com/path', currency: { code: 'eur', minorUnit: 7 }, securityTxt: { contact: 'me', expires: 'soon' }, ucp: { manifest: {} } }),
     (error) => {
       assert.ok(error instanceof ConfigError);
       assert.equal(error.errors.length, 8);
@@ -29,7 +29,7 @@ test('config errors are collected and reported together', () => {
       assert.match(error.message, /brand is required/);
       assert.match(error.message, /currency\.minorUnit/);
       assert.match(error.message, /securityTxt\.contact/);
-      assert.match(error.message, /ucp: the \/\.well-known\/ucp manifest was removed/);
+      assert.match(error.message, /ucp: the 3\.0 manifest options are gone/);
       return true;
     },
   );

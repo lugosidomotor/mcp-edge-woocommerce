@@ -23,8 +23,11 @@ export const SEARCH_PAGE_MAX = 250;
 export const CATEGORIES_PER_PAGE_MAX = 50;
 export const CATEGORIES_PER_PAGE_DEFAULT = 25;
 export const PRICE_MAX = 1_000_000_000;
+export const BATCH_MAX = 20;
+const BATCH_VARIANTS = 10;
+const BATCH_DESCRIPTION = 600;
 
-export const SUMMARY_FIELDS = ['id', 'name', 'slug', 'sku', 'permalink', 'prices', 'on_sale', 'is_in_stock', 'is_purchasable', 'short_description', 'categories', 'images.0.src'];
+export const SUMMARY_FIELDS = ['id', 'name', 'slug', 'sku', 'permalink', 'prices', 'on_sale', 'is_in_stock', 'is_on_backorder', 'is_purchasable', 'short_description', 'categories', 'images.0.src'];
 export const DETAIL_FIELDS = [...SUMMARY_FIELDS, 'description', 'attributes', 'images.1.src', 'images.2.src', 'images.3.src', 'images.4.src'];
 export const CATEGORY_FIELDS = ['id', 'name', 'slug', 'parent', 'count', 'permalink'];
 
@@ -126,6 +129,7 @@ export function formatSummary(p, cfg) {
     ...prices,
     on_sale: Boolean(p.on_sale),
     in_stock: Boolean(p.is_in_stock),
+    stock_status: p.is_on_backorder ? 'onbackorder' : p.is_in_stock ? 'instock' : 'outofstock',
     purchasable: isPurchasable(p, prices),
     short_description: stripHtml(p.short_description).slice(0, 320),
     categories: (Array.isArray(p.categories) ? p.categories : []).filter(isProduct).map((c) => ({ id: c.id, name: stripHtml(c.name), slug: String(c.slug ?? '') })),
@@ -170,7 +174,8 @@ const PRODUCT_PROPERTIES = {
   currency: { type: 'string' },
   price_range: { type: 'object', properties: { min: NUM_OR_NULL, max: NUM_OR_NULL } },
   on_sale: { type: 'boolean' },
-  in_stock: { type: 'boolean' },
+  in_stock: { type: 'boolean', description: 'Can be ordered now (WooCommerce meaning: backorders included). stock_status says which.' },
+  stock_status: { type: 'string', enum: ['instock', 'onbackorder', 'outofstock', 'unknown'] },
   purchasable: { type: 'boolean', description: 'Can be bought online (has a price, WooCommerce allows purchase).' },
   short_description: { type: 'string' },
   categories: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'name', 'slug'] } },
@@ -180,7 +185,7 @@ const DATA_AS_OF = {
   type: 'string',
   description: 'Catalog mirror only: when this copy of the catalog was last synchronized with the store (ISO 8601). Prices and stock may have changed since.',
 };
-const PRODUCT_REQUIRED = ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'purchasable', 'short_description', 'categories', 'image'];
+const PRODUCT_REQUIRED = ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'stock_status', 'purchasable', 'short_description', 'categories', 'image'];
 
 const SEARCH_OUTPUT = {
   type: 'object',
@@ -216,6 +221,7 @@ const DETAIL_OUTPUT = {
           price: NUM_OR_NULL,
           regular_price: NUM_OR_NULL,
           in_stock: { type: 'boolean' },
+          stock_status: { type: 'string', enum: ['instock', 'onbackorder', 'outofstock', 'unknown'] },
           attributes: { type: 'object', additionalProperties: { type: 'string' } },
           image: { type: ['string', 'null'] },
         },
@@ -247,6 +253,57 @@ const CATEGORIES_OUTPUT = {
   required: ['count', 'page', 'per_page', 'total', 'total_pages', 'categories'],
 };
 
+const SUMMARY_LIST = { type: 'array', items: { type: 'object', properties: PRODUCT_PROPERTIES, required: PRODUCT_REQUIRED } };
+const BATCH_OUTPUT = {
+  type: 'object',
+  properties: {
+    data_as_of: DATA_AS_OF,
+    returned: { type: 'integer' },
+    products: { type: 'array', items: { type: 'object', properties: { ...DETAIL_OUTPUT.properties, variants_total: { type: 'integer' } }, required: PRODUCT_REQUIRED } },
+    not_found: { type: 'array', items: { type: ['integer', 'string'] } },
+  },
+  required: ['returned', 'products', 'not_found'],
+};
+const SIMILAR_OUTPUT = {
+  type: 'object',
+  properties: {
+    data_as_of: DATA_AS_OF,
+    base: { type: 'object', properties: PRODUCT_PROPERTIES },
+    method: { type: 'string', enum: ['category_price', 'meaning'], description: 'category_price: same category, close in price; meaning: nearest by meaning (semantic index).' },
+    returned: { type: 'integer' },
+    products: SUMMARY_LIST,
+  },
+  required: ['base', 'method', 'returned', 'products'],
+};
+const COUNTED = { type: 'array', items: { type: 'object', properties: { value: { type: 'string' }, count: { type: 'integer' } }, required: ['value', 'count'] } };
+const FACETS_OUTPUT = {
+  type: 'object',
+  properties: {
+    data_as_of: DATA_AS_OF,
+    total_products: { type: 'integer' },
+    price: { type: 'object', properties: { min: NUM_OR_NULL, max: NUM_OR_NULL, currency: { type: 'string' } } },
+    stock: { type: 'object', additionalProperties: { type: 'integer' }, description: 'Products per stock status.' },
+    categories: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, slug: { type: 'string' }, url: { type: 'string' }, count: { type: 'integer' } } } },
+    colors: COUNTED,
+    sizes: COUNTED,
+    materials: COUNTED,
+  },
+  required: ['total_products', 'price', 'stock', 'categories', 'colors', 'sizes', 'materials'],
+};
+const CHANGE_ITEM = { type: 'object', properties: { ...PRODUCT_PROPERTIES, old_price: NUM_OR_NULL, new_price: NUM_OR_NULL, change_percent: { type: 'number' }, changed_at: { type: 'string' }, changed_variant_id: { type: 'integer' } } };
+const CHANGES_OUTPUT = {
+  type: 'object',
+  properties: {
+    data_as_of: DATA_AS_OF,
+    since: { type: 'string' },
+    price_drops: { type: 'array', items: CHANGE_ITEM },
+    price_increases: { type: 'array', items: CHANGE_ITEM },
+    new_products: { type: 'array', items: { type: 'object', properties: { ...PRODUCT_PROPERTIES, first_seen_at: { type: 'string' } } } },
+    note: { type: 'string' },
+  },
+  required: ['since', 'price_drops', 'price_increases', 'new_products'],
+};
+
 const quoted = (list) => list.map((v) => `'${v}'`).join(', ');
 
 /** Validate, then normalize: what the transform returns is what gets cached. */
@@ -262,7 +319,7 @@ const transform = (check, normalize) => (raw) => {
  * Builds the tool list for a normalized config. `api` is the Store API client; `mirror` the D1 reader
  * (createMirror), used instead of `api` when catalog.mirror is enabled.
  */
-export function buildTools(cfg, api, mirror = null) {
+export function buildTools(cfg, api, mirror = null, semantic = null) {
   const { brand } = cfg;
   const ex = cfg.examples;
   const money = cfg.currency.code;
@@ -281,6 +338,46 @@ export function buildTools(cfg, api, mirror = null) {
     throw new Error('catalog.mirror is enabled but no mirror reader was given');
   }
   const copyNote = cfg.catalog.copyNote;
+  const fromFeed = cfg.catalog.source === 'feed';
+  const semanticOn = Boolean(fromMirror && semantic?.enabled);
+  const variantFilterProperties = fromFeed
+    ? {
+        color: { type: 'string', maxLength: 60, description: 'Optional colour, checked on the same variant as the price and stock filters (e.g. "anthracite").' },
+        size: { type: 'string', maxLength: 60, description: 'Optional size, checked on the same variant (e.g. "160x200").' },
+        material: { type: 'string', maxLength: 60, description: 'Optional material, checked on the same variant (e.g. "velvet").' },
+      }
+    : {};
+  /** Search filters of the catalog copy from tool arguments (shared by search and facets). */
+  const mirrorFilter = (a) => {
+    if (a.min_price !== undefined && a.max_price !== undefined && a.min_price > a.max_price) {
+      throw new ToolError(`min_price (${a.min_price}) must not be greater than max_price (${a.max_price}).`);
+    }
+    const skus = a.sku ? a.sku.split(',') : undefined;
+    if (skus && skus.length > 1) {
+      skus.push(a.sku); // like the Store API: the whole string is tried as one SKU too
+    }
+    return {
+      terms: a.query ? searchTerms(a.query) : [],
+      searchMode: Boolean(a.query),
+      category: a.category ? categoryRef(a.category) : undefined,
+      skus,
+      minPrice: a.min_price !== undefined ? toMinorUnits(a.min_price, 'min_price') : undefined,
+      maxPrice: a.max_price !== undefined ? toMinorUnits(a.max_price, 'max_price') : undefined,
+      inStockOnly: a.in_stock_only === true,
+      onSale: a.on_sale,
+      purchasableOnly: cfg.catalog.hideUnpurchasable,
+      color: a.color,
+      size: a.size,
+      material: a.material,
+    };
+  };
+  const rankByMeaning = async (ctx, text) => {
+    try {
+      return await semantic.rank(ctx.env, text, 100);
+    } catch (error) {
+      throw new UpstreamError(`search by meaning did not answer (${String(error?.message ?? error).slice(0, 120)})`, { retryable: true, code: 'semantic_error' });
+    }
+  };
   /** Times a mirror read for the usage log. */
   const timed = async (trace, read) => {
     const started = Date.now();
@@ -337,6 +434,16 @@ export function buildTools(cfg, api, mirror = null) {
         max_price: { type: 'number', minimum: 0, maximum: PRICE_MAX, description: `Optional maximum price in ${money}.` },
         in_stock_only: { type: 'boolean', description: 'If true, only return in-stock products (default: false).' },
         on_sale: { type: 'boolean', description: 'If true, only products on sale; if false, only products not on sale.' },
+        ...variantFilterProperties,
+        ...(semanticOn
+          ? {
+              match: {
+                type: 'string',
+                enum: ['keyword', 'meaning'],
+                description: "keyword (default): every word of the query must occur. meaning: the products closest in meaning to the query (e.g. 'comfortable sofa bed for a small flat'), then the other filters, best match first.",
+              },
+            }
+          : {}),
         orderby: { type: 'string', enum: orderby, description: `Sort field (default: ${orderby.includes('popularity') ? 'popularity' : orderby[0]}).` },
         order: { type: 'string', enum: ['asc', 'desc'], description: 'Sort direction (default: desc for popularity/date, asc for price/title).' },
         per_page: { type: 'integer', minimum: 1, maximum: SEARCH_PER_PAGE_MAX, description: `Number of products to return (1–${SEARCH_PER_PAGE_MAX}, default: ${SEARCH_PER_PAGE_DEFAULT}).` },
@@ -354,31 +461,21 @@ export function buildTools(cfg, api, mirror = null) {
       const sort = a.orderby ?? (orderby.includes('popularity') ? 'popularity' : orderby[0]);
       const order = a.order ?? (sort === 'price' || sort === 'title' ? 'asc' : 'desc');
       if (fromMirror) {
-        const category = a.category ? categoryRef(a.category) : undefined;
-        const skus = a.sku ? a.sku.split(',') : undefined;
-        if (skus && skus.length > 1) {
-          skus.push(a.sku); // like the Store API: the whole string is tried as one SKU too
+        const f = mirrorFilter(a);
+        let rankIds;
+        if (a.match === 'meaning') {
+          if (!a.query) {
+            throw new ToolError("match 'meaning' needs a query.");
+          }
+          rankIds = await rankByMeaning(ctx, a.query);
+          f.terms = [];
         }
-        const r = await timed(trace, () =>
-          mirror.searchProducts(ctx, {
-            terms: a.query ? searchTerms(a.query) : [],
-            searchMode: Boolean(a.query),
-            category,
-            skus,
-            minPrice: a.min_price !== undefined ? toMinorUnits(a.min_price, 'min_price') : undefined,
-            maxPrice: a.max_price !== undefined ? toMinorUnits(a.max_price, 'max_price') : undefined,
-            inStockOnly: a.in_stock_only === true,
-            onSale: a.on_sale,
-            purchasableOnly: cfg.catalog.hideUnpurchasable,
-            nameFirst: a.orderby === undefined,
-            sort,
-            order,
-            limit: perPage,
-            offset: (page - 1) * perPage,
-          }),
-        );
+        const r = await timed(trace, () => mirror.searchProducts(ctx, { ...f, rankIds, nameFirst: a.orderby === undefined, sort, order, limit: perPage, offset: (page - 1) * perPage }));
         const totalPages = Math.ceil(r.total / perPage);
         const result = { total_matches: r.total, page, per_page: perPage, total_pages: totalPages, returned: r.products.length, data_as_of: r.asOf, products: r.products };
+        if (rankIds) {
+          result.match = 'meaning';
+        }
         if (page > totalPages) {
           result.note = totalPages === 0 ? 'No products match these filters.' : `Page ${page} is past the last page (${totalPages}).`;
         }
@@ -444,7 +541,7 @@ export function buildTools(cfg, api, mirror = null) {
     description: describe(
       'get_product_details',
       fromMirror
-        ? `Fetch full details of a single ${brand} product (${copyNote}) by numeric WooCommerce product ID, variant ID or URL slug${cfg.catalog.source === 'feed' ? ', including its variants with their own prices and stock' : ''}. Give either id or slug (id wins if both are given).`
+        ? `Fetch full details of a single ${brand} product (${copyNote}) by numeric WooCommerce product ID, variant ID or URL slug${fromFeed ? ', including its variants with their own prices, stock status and attributes' : ''}. Give either id or slug (id wins if both are given).`
         : `Fetch full live details of a single ${brand} product by numeric WooCommerce product ID or URL slug. Give either id or slug (id wins if both are given).`,
     ),
     annotations: { title: 'Product details', ...READ_ONLY },
@@ -545,6 +642,149 @@ export function buildTools(cfg, api, mirror = null) {
       return { count: categories.length, page, per_page: perPage, total, total_pages: totalPages, categories };
     },
   });
+
+  if (fromMirror) {
+    const filterProperties = (props) => {
+      const out = {};
+      for (const key of ['query', 'category', 'sku', 'min_price', 'max_price', 'in_stock_only', 'on_sale', 'color', 'size', 'material']) {
+        if (props[key]) {
+          out[key] = props[key];
+        }
+      }
+      return out;
+    };
+    const searchProps = tools[0].inputSchema.properties;
+
+    tools.push({
+      name: 'get_products',
+      title: 'Several products',
+      description: `Fetch up to ${BATCH_MAX} ${brand} products at once by product ID, variant ID or URL slug, e.g. to compare them: price (range), stock status, attributes, a short description and up to ${BATCH_VARIANTS} variants each. Use get_product_details for every variant and the full description.`,
+      annotations: { title: 'Several products', ...READ_ONLY },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ids: { type: 'array', items: { type: 'integer', minimum: 1 }, maxItems: BATCH_MAX, description: 'Product or variant IDs.' },
+          slugs: { type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: BATCH_MAX, description: 'Product URL slugs.' },
+        },
+        additionalProperties: false,
+      },
+      outputSchema: BATCH_OUTPUT,
+      async run(a, ctx, trace) {
+        const ids = a.ids ?? [];
+        const slugs = (a.slugs ?? []).map((x) => sanitizeSlug(x)).filter(Boolean);
+        if (!ids.length && !slugs.length) {
+          throw new ToolError('Provide ids and/or slugs.');
+        }
+        if (ids.length + slugs.length > BATCH_MAX) {
+          throw new ToolError(`At most ${BATCH_MAX} products per call (got ${ids.length + slugs.length}).`);
+        }
+        const loaded = await timed(trace, () => mirror.loadProducts(ctx, { ids, slugs }));
+        const products = [];
+        const notFound = [];
+        const seen = new Set();
+        for (const input of [...ids, ...slugs]) {
+          const pid = loaded.resolve(input);
+          if (pid === null) {
+            notFound.push(input);
+            continue;
+          }
+          if (seen.has(pid)) {
+            continue;
+          }
+          seen.add(pid);
+          const { variants, description, ...rest } = loaded.products.get(pid).detail;
+          products.push({
+            ...rest,
+            description: String(description ?? '').slice(0, BATCH_DESCRIPTION),
+            ...(variants ? { variants: variants.slice(0, BATCH_VARIANTS), variants_total: variants.length } : {}),
+          });
+        }
+        return { data_as_of: loaded.asOf, returned: products.length, products, not_found: notFound };
+      },
+    });
+
+    tools.push({
+      name: 'find_similar_products',
+      title: 'Similar products',
+      description: semanticOn
+        ? `Products similar to a ${brand} product (by product or variant ID): nearest by meaning in the catalog, e.g. alternatives to an out-of-stock item.`
+        : `Products similar to a ${brand} product (by product or variant ID): same category (then its parent), within half to double its price, closest in price first, e.g. alternatives to an out-of-stock item.`,
+      annotations: { title: 'Similar products', ...READ_ONLY },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer', minimum: 1, description: 'Product or variant ID.' },
+          per_page: { type: 'integer', minimum: 1, maximum: SEARCH_PER_PAGE_MAX, description: 'Number of products (default 5).' },
+          in_stock_only: { type: 'boolean', description: 'Only products in stock (default true).' },
+        },
+        required: ['id'],
+        additionalProperties: false,
+      },
+      outputSchema: SIMILAR_OUTPUT,
+      async run(a, ctx, trace) {
+        if (a.id === undefined) {
+          throw new ToolError("Provide the product's 'id'.");
+        }
+        let rankIds = null;
+        if (semanticOn) {
+          rankIds = await semantic.neighbors(ctx.env, a.id, 50).catch(() => null);
+        }
+        const r = await timed(trace, () =>
+          mirror.similar(ctx, { id: a.id, limit: a.per_page ?? 5, inStockOnly: a.in_stock_only !== false, purchasableOnly: cfg.catalog.hideUnpurchasable, rankIds }),
+        );
+        if (!r.base) {
+          throw new ToolError(`No product found with id ${a.id}.`);
+        }
+        return { data_as_of: r.asOf, base: r.base, method: r.method, returned: r.products.length, products: r.products };
+      },
+    });
+
+    tools.push({
+      name: 'get_catalog_facets',
+      title: 'Catalog overview',
+      description: `What the ${brand} catalog offers for a set of filters (same filters as search_products): number of products, price range, stock, top categories${fromFeed ? ', and the colours, sizes and materials available (each with its number of products)' : ''}. Use it to narrow a search before listing products.`,
+      annotations: { title: 'Catalog overview', ...READ_ONLY },
+      inputSchema: {
+        type: 'object',
+        properties: { ...filterProperties(searchProps), top: { type: 'integer', minimum: 1, maximum: 30, description: 'Values per list (default 15).' } },
+        additionalProperties: false,
+      },
+      outputSchema: FACETS_OUTPUT,
+      async run(a, ctx, trace) {
+        const r = await timed(trace, () => mirror.facets(ctx, mirrorFilter(a), a.top ?? 15));
+        const { asOf, ...rest } = r;
+        return { data_as_of: asOf, ...rest };
+      },
+    });
+
+    tools.push({
+      name: 'get_catalog_changes',
+      title: 'Price changes and new products',
+      description: `Recent changes in the ${brand} catalog: the biggest price drops and increases, and newly listed products, over the last N days.`,
+      annotations: { title: 'Price changes and new products', ...READ_ONLY },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          days: { type: 'integer', minimum: 1, maximum: 90, description: 'Look-back window in days (default 7).' },
+          limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Products per list (default 10).' },
+        },
+        additionalProperties: false,
+      },
+      outputSchema: CHANGES_OUTPUT,
+      async run(a, ctx, trace) {
+        const since = Date.now() - (a.days ?? 7) * 86400e3;
+        const r = await timed(trace, () => mirror.changes(ctx, { since, limit: a.limit ?? 10 }));
+        return {
+          data_as_of: r.asOf,
+          since: new Date(since).toISOString(),
+          price_drops: r.price_drops,
+          price_increases: r.price_increases,
+          new_products: r.new_products,
+          note: 'History starts when the catalog copy is first published; the products of that first copy are not listed as new.',
+        };
+      },
+    });
+  }
 
   if (cfg.storeInfo) {
     const always = Object.hasOwn(cfg.storeInfo, cfg.storeInfoAlwaysInclude) ? cfg.storeInfoAlwaysInclude : null;

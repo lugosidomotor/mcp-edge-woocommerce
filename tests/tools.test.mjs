@@ -209,7 +209,7 @@ test('a page past the end says so', async () => {
 test('product summaries are clean', async () => {
   const { worker } = makeWorker();
   const p = (await callTool(worker, 'search_products', { query: 'grey' })).data.products[0];
-  assert.deepEqual(Object.keys(p), ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'purchasable', 'short_description', 'categories', 'image']);
+  assert.deepEqual(Object.keys(p), ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'stock_status', 'purchasable', 'short_description', 'categories', 'image']);
   assert.equal(p.short_description, 'Short & sweet');
   assert.equal(p.price, 1299);
   const full = (await callTool(worker, 'get_product_details', { slug: 'grey-sofa' })).data;

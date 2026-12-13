@@ -1,26 +1,34 @@
 /**
  * Product feed source for the catalog mirror: Google Merchant Center and Meta catalog feeds (RSS 2.0 or Atom
- * with the g: namespace), as WooCommerce feed plugins publish them as static files.
+ * with the Google namespace), as WooCommerce feed plugins publish them as static files.
  *
- * - Change check: the first 8 KB (one HTTP Range request) carry <lastBuildDate> (RSS) or <updated> (Atom).
- *   When it equals the last processed build, nothing else is downloaded. A feed without a build date, or a
- *   server without Range support, is downloaded and compared by content hash.
- * - Streaming parse: items are handled as the body arrives, so memory does not grow with the feed size.
- * - Offers are grouped into products by g:item_group_id (the parent product ID; variations carry it), so a
- *   chair in six colours is one product with six variants, like on the storefront.
- * - IDs must be the WooCommerce product / variation IDs (numbers), as most WooCommerce feed plugins emit them.
+ * - Change check: the first 8 KB (one HTTP Range request) carry <lastBuildDate> (RSS) or <updated> (Atom);
+ *   an ETag / Last-Modified from the previous download is sent as well. Same build → nothing else is
+ *   downloaded. A feed without a build date, or a server without Range support, is downloaded in full.
+ * - Streaming parse: items are handled as the body arrives (no document-sized string). XML comments are
+ *   ignored, a "</item>" inside CDATA does not end an item, and the Google namespace may use any prefix.
+ *   This is a parser for product feeds, not a general XML parser: a feed that is not well-formed enough to
+ *   find its items is rejected, never half-read.
+ * - Offers are grouped into products by g:item_group_id (the parent product ID), and every offer is also kept
+ *   as a variant row, so filters (colour, size, price, stock) are checked on one and the same variant.
+ * - Prices must be in the store currency; an item with another currency, a sale price in a different
+ *   currency, or an unreadable amount is invalid. A sale counts only inside g:sale_price_effective_date.
+ * - Unknown availability is "unknown", never "in stock".
  * - Categories: the feed only names the primary category path (g:product_type). The category tree (IDs,
- *   slugs, URLs) comes from one light Store API request (no products are rendered), and each product is
- *   matched by its path, then by the category slugs in its URL, then by a unique category name.
+ *   slugs, URLs) comes from one light Store API request, and each product is matched by its path, then by
+ *   the category slugs in its URL, then by a unique category name.
  */
 import { fold } from './mirror.mjs';
 import { stripHtml } from './tools.mjs';
 
 export const HEAD_BYTES = 8192;
 export const FEED_MAX_CHARS = 128 * 1024 * 1024;
-export const FEED_MAX_OFFERS = 200_000;
-const MAX_VARIANTS = 50;
+// Everything parsed is held in memory until the snapshot is published: about 15 KB per offer including the
+// rows and their JSON. 10,000 offers stay well inside a Worker's 128 MB.
+export const FEED_MAX_OFFERS = 10_000;
+const MAX_VARIANTS_IN_DETAIL = 50;
 const MAX_IMAGES = 5;
+const GOOGLE_NS = 'http://base.google.com/ns/1.0';
 
 export class FeedError extends Error {
   constructor(message) {
@@ -50,15 +58,26 @@ export function feedBuild(head) {
   return m ? m[2].trim() : null;
 }
 
-/** All fields of one <item> / <entry>: { name: [values] } with the g: prefix removed and entities decoded. */
-export function parseItem(xml) {
+/** The prefix the document binds to the Google namespace ("g" by convention). */
+export function googlePrefix(head) {
+  const m = new RegExp(`xmlns:([A-Za-z_][\\w.-]*)\\s*=\\s*["']${GOOGLE_NS.replace(/[.]/g, '\\.')}/?["']`).exec(String(head ?? ''));
+  return m ? m[1] : 'g';
+}
+
+/** All fields of one <item> / <entry>: { name: [values] } with the namespace prefix removed and entities decoded. */
+export function parseItem(xml, prefix = 'g') {
   const fields = {};
   const add = (name, value) => {
     (fields[name] ??= []).push(value);
   };
   const body = xml.replace(/^<(item|entry)\b[^>]*>/i, '').replace(/<\/(item|entry)>$/i, '');
-  for (const m of body.matchAll(/<((?:g:)?[a-z_0-9]+)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
-    add(m[1].replace(/^g:/i, '').toLowerCase(), decodeEntities(m[2]).trim());
+  const strip = new RegExp(`^(?:${prefix.replace(/[.-]/g, '\\$&')}|g):`, 'i');
+  for (const m of body.matchAll(/<((?:[A-Za-z_][\w.-]*:)?[a-z_0-9]+)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+    const name = m[1].replace(strip, '');
+    if (name.includes(':')) {
+      continue; // another namespace
+    }
+    add(name.toLowerCase(), decodeEntities(m[2]).trim());
   }
   if (!fields.link) {
     const href = /<link\b[^>]*\bhref="([^"]+)"/i.exec(body); // Atom
@@ -70,8 +89,36 @@ export function parseItem(xml) {
 }
 
 /**
- * Reads a feed body item by item. Calls onItem(xml) per <item>/<entry>; returns { head, items, complete }.
- * `complete`: the document ended with </rss> or </feed> (not cut off).
+ * Index of the closing tag of an item whose body starts at `from`, skipping CDATA sections; -1 when more
+ * data is needed. Every search is bounded by the item, so the cost is linear in the feed size.
+ */
+function findClose(buffer, from, tag) {
+  const close = `</${tag}>`;
+  let at = from;
+  for (;;) {
+    const end = buffer.indexOf(close, at);
+    if (end < 0) {
+      return -1;
+    }
+    const cdata = buffer.slice(at, end).indexOf('<![CDATA[');
+    if (cdata < 0) {
+      return end;
+    }
+    const cdataEnd = buffer.indexOf(']]>', at + cdata + 9);
+    if (cdataEnd < 0) {
+      return -1;
+    }
+    at = cdataEnd + 3;
+  }
+}
+
+const ITEM_START = /<(item|entry)[\s>]/g;
+
+/**
+ * Reads a feed body item by item. Calls onItem(xml, prefix) per <item>/<entry>; returns
+ * { head, items, complete, prefix }. `complete`: the document ended with </rss> or </feed> (not cut off).
+ * Linear in the feed size whatever the chunk sizes: a read position moves through the buffer, which is
+ * compacted only when the next chunk arrives.
  */
 export async function readFeed(stream, onItem, { maxChars = FEED_MAX_CHARS, maxItems = FEED_MAX_OFFERS } = {}) {
   if (!stream) {
@@ -79,7 +126,9 @@ export async function readFeed(stream, onItem, { maxChars = FEED_MAX_CHARS, maxI
   }
   const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
+  let pos = 0;
   let head = null;
+  let prefix = 'g';
   let chars = 0;
   let items = 0;
   try {
@@ -92,27 +141,46 @@ export async function readFeed(stream, onItem, { maxChars = FEED_MAX_CHARS, maxI
       if (chars > maxChars) {
         throw new FeedError(`the feed is larger than ${Math.round(maxChars / 1048576)} MB`);
       }
-      buffer += value;
+      buffer = buffer.slice(pos) + value;
+      pos = 0;
       for (;;) {
-        const start = buffer.search(/<(item|entry)[\s>]/);
+        ITEM_START.lastIndex = pos;
+        const found = ITEM_START.exec(buffer);
+        const start = found ? found.index : -1;
+        // A comment before the next item (or in the tail): skip it; an unfinished one waits for more data.
+        const gap = start >= 0 ? buffer.slice(pos, start).indexOf('<!--') : buffer.indexOf('<!--', pos) - pos;
+        const comment = gap >= 0 ? pos + gap : -1;
+        if (comment >= 0) {
+          const commentEnd = buffer.indexOf('-->', comment + 4);
+          if (commentEnd < 0) {
+            break;
+          }
+          if (head === null && start >= 0 && comment < start) {
+            head = buffer.slice(0, comment);
+            prefix = googlePrefix(head);
+          }
+          pos = commentEnd + 3;
+          continue;
+        }
         if (start < 0) {
           break;
         }
         if (head === null) {
           head = buffer.slice(0, start);
+          prefix = googlePrefix(head);
         }
-        const tag = buffer.startsWith('<item', start) ? 'item' : 'entry';
-        const end = buffer.indexOf(`</${tag}>`, start);
+        const tag = found[1];
+        const end = findClose(buffer, start, tag);
         if (end < 0) {
-          buffer = buffer.slice(start);
+          pos = start;
           break;
         }
         const close = end + tag.length + 3;
         if (++items > maxItems) {
           throw new FeedError(`the feed has more than ${maxItems} items`);
         }
-        onItem(buffer.slice(start, close));
-        buffer = buffer.slice(close);
+        onItem(buffer.slice(start, close).replace(/<!--[\s\S]*?-->/g, ''), prefix);
+        pos = close;
       }
     }
   } catch (error) {
@@ -122,13 +190,29 @@ export async function readFeed(stream, onItem, { maxChars = FEED_MAX_CHARS, maxI
     }
     throw new FeedError('the feed download broke off or timed out');
   }
-  return { head: head ?? buffer, items, complete: /<\/(rss|feed)>\s*$/i.test(buffer) };
+  const tail = buffer.slice(pos).replace(/<!--[\s\S]*?-->/g, '');
+  return { head: head ?? tail, items, prefix, complete: /<\/(rss|feed)>\s*$/i.test(tail) };
 }
 
 /** "49900 HUF", "129.90 EUR" (Google format; a decimal comma is tolerated) → { amount, currency }. */
 export function parsePrice(text) {
   const m = /^\s*(\d+(?:[.,]\d{1,4})?)\s*([A-Z]{3})\s*$/.exec(String(text ?? ''));
-  return m ? { amount: Number(m[1].replace(',', '.')), currency: m[2] } : null;
+  if (!m) {
+    return null;
+  }
+  const amount = Number(m[1].replace(',', '.'));
+  return Number.isFinite(amount) ? { amount, currency: m[2] } : null;
+}
+
+/** "2026-12-01T00:00+01:00/2026-12-08T23:59+01:00" → { start, end } in ms (either may be null). */
+export function parseSaleWindow(text) {
+  const [a, b] = String(text ?? '').split('/');
+  if (!a || !b) {
+    return null;
+  }
+  const start = Date.parse(a.trim());
+  const end = Date.parse(b.trim());
+  return Number.isFinite(start) || Number.isFinite(end) ? { start: Number.isFinite(start) ? start : null, end: Number.isFinite(end) ? end : null } : null;
 }
 
 const STOCK = {
@@ -180,7 +264,7 @@ export function groupName(titles, attributeValues = []) {
 
 /**
  * Category lookup over the store's category tree (formatted categories: id, name, slug, parent).
- * resolve(productType, link) → category id or null.
+ * resolve(productType, link) → category id or null; path(id) → "A > B > C".
  */
 export function categoryIndex(categories) {
   const byId = new Map(categories.map((c) => [c.id, c]));
@@ -188,20 +272,24 @@ export function categoryIndex(categories) {
   const bySlug = new Map();
   const byName = new Map();
   const push = (map, key, id) => map.set(key, [...(map.get(key) ?? []), id]);
-  for (const c of categories) {
-    const names = [];
+  const names = (c) => {
+    const out = [];
     const seen = new Set();
     for (let node = c; node && !seen.has(node.id); node = byId.get(node.parent)) {
       seen.add(node.id);
-      names.unshift(fold(decodeEntities(node.name)));
+      out.unshift(decodeEntities(node.name));
     }
-    push(byPath, names.join(' > '), c.id);
+    return out;
+  };
+  for (const c of categories) {
+    push(byPath, names(c).map(fold).join(' > '), c.id);
     push(bySlug, String(c.slug).toLowerCase(), c.id);
     push(byName, fold(decodeEntities(c.name)), c.id);
   }
   const unique = (list) => (list && list.length === 1 ? list[0] : null);
   return {
     byId,
+    path: (id) => (byId.has(id) ? names(byId.get(id)).join(' > ') : ''),
     resolve(productType, link) {
       const parts = String(productType ?? '')
         .split('>')
@@ -237,52 +325,100 @@ export function categoryIndex(categories) {
 const first = (fields, name) => fields[name]?.find((v) => v !== '') ?? null;
 
 /**
- * One feed item (parseItem() result) as a compact offer, or null when it has no numeric id / item_group_id,
- * no title or no price. Only what the copy keeps survives, so memory stays small while the feed streams in.
+ * One feed item (parseItem() result) as a compact offer: { offer } or { invalid: reason, group }.
+ * `group` is the numeric product ID when it can be read, so the copy can keep that product's previous data.
  */
-export function toOffer(fields) {
+export function toOffer(fields, cfg, now = Date.now()) {
   const id = first(fields, 'id');
-  const group = first(fields, 'item_group_id') ?? id;
-  const price = parsePrice(first(fields, 'price'));
-  const title = first(fields, 'title');
-  if (!/^\d+$/.test(String(id)) || !/^\d+$/.test(String(group)) || !price || !title) {
-    return null;
+  const groupRaw = first(fields, 'item_group_id') ?? id;
+  const group = /^\d+$/.test(String(groupRaw)) ? Number(groupRaw) : null;
+  const invalid = (reason) => ({ invalid: reason, group });
+  if (!/^\d+$/.test(String(id)) || group === null) {
+    return invalid('no numeric id / item_group_id');
   }
-  const sale = parsePrice(first(fields, 'sale_price'));
-  const onSale = Boolean(sale && sale.amount < price.amount);
+  const title = first(fields, 'title');
+  if (!title) {
+    return invalid('no title');
+  }
+  const price = parsePrice(first(fields, 'price'));
+  if (!price) {
+    return invalid('no readable price');
+  }
+  if (price.currency !== cfg.currency.code) {
+    return invalid(`price in ${price.currency}, not ${cfg.currency.code}`);
+  }
+  const scale = 10 ** cfg.currency.minorUnit;
+  const minor = (amount) => Math.round(amount * scale);
+  if (!Number.isSafeInteger(minor(price.amount))) {
+    return invalid('price out of range');
+  }
+  let sale = null;
+  const saleText = first(fields, 'sale_price');
+  if (saleText) {
+    sale = parsePrice(saleText);
+    if (!sale || sale.currency !== price.currency || !Number.isSafeInteger(minor(sale.amount))) {
+      return invalid('unreadable sale price or another currency');
+    }
+    if (sale.amount >= price.amount) {
+      sale = null; // not a reduction
+    }
+  }
+  const window = sale ? parseSaleWindow(first(fields, 'sale_price_effective_date')) : null;
+  const saleActive = Boolean(sale && (!window || ((window.start === null || window.start <= now) && (window.end === null || now < window.end))));
+  const availability = String(first(fields, 'availability') ?? '').toLowerCase();
   return {
-    id: Number(id),
-    group: Number(group),
-    isVariant: Boolean(first(fields, 'item_group_id')),
-    title: stripHtml(title),
-    description: stripHtml(first(fields, 'description') ?? '').slice(0, 2400),
-    link: first(fields, 'link'),
-    images: [...(fields.image_link ?? []), ...(fields.additional_image_link ?? [])].filter(Boolean).slice(0, 8),
-    stock: STOCK[String(first(fields, 'availability') ?? '').toLowerCase()] ?? 'instock',
-    regular: price.amount,
-    current: onSale ? sale.amount : price.amount,
-    currency: price.currency,
-    onSale,
-    codes: [first(fields, 'mpn'), first(fields, 'gtin')].filter(Boolean),
-    attributes: Object.fromEntries(['color', 'size', 'material'].map((k) => [k, first(fields, k)]).filter(([, v]) => v)),
-    brand: first(fields, 'brand'),
-    productType: first(fields, 'product_type'),
+    offer: {
+      id: Number(id),
+      group,
+      isVariant: Boolean(first(fields, 'item_group_id')),
+      title: stripHtml(title),
+      description: stripHtml(first(fields, 'description') ?? '').slice(0, 2400),
+      link: first(fields, 'link'),
+      images: [...(fields.image_link ?? []), ...(fields.additional_image_link ?? [])].filter(Boolean).slice(0, 8),
+      stock: STOCK[availability] ?? 'unknown',
+      regular: price.amount,
+      current: saleActive ? sale.amount : price.amount,
+      onSale: saleActive,
+      // Future moments when this price changes by itself (a sale starts or ends).
+      boundaries: sale && window ? [window.start, window.end].filter((t) => t !== null && t > now) : [],
+      currency: price.currency,
+      codes: [first(fields, 'mpn'), first(fields, 'gtin')].filter(Boolean),
+      attributes: Object.fromEntries(['color', 'size', 'material'].map((k) => [k, first(fields, k)]).filter(([, v]) => v)),
+      brand: first(fields, 'brand'),
+      productType: first(fields, 'product_type'),
+      googleCategory: first(fields, 'google_product_category'),
+    },
   };
 }
 
+const STOCK_ORDER = ['instock', 'onbackorder', 'outofstock', 'unknown'];
+
+/** Product stock from its variants: in stock if any is, else on backorder, else out of stock, else unknown. */
+export function combineStock(statuses) {
+  for (const status of STOCK_ORDER) {
+    if (statuses.includes(status)) {
+      return status;
+    }
+  }
+  return 'unknown';
+}
+
 /**
- * Groups offers (toOffer() results) into product records for the mirror (see src/sync.mjs).
- * @returns {{ records: object[], unmatchedCategories: number }}
+ * Groups offers into product records for the mirror (see src/sync.mjs).
+ * @returns {{ records: object[], unmatchedCategories: number, nextPriceChange: number|null }}
  */
 export function buildRecords(offers, cfg, index) {
   const scale = 10 ** cfg.currency.minorUnit;
   const groups = new Map();
+  let nextPriceChange = null;
   for (const offer of offers) {
-    const key = offer.group;
-    if (!groups.has(key)) {
-      groups.set(key, []);
+    if (!groups.has(offer.group)) {
+      groups.set(offer.group, []);
     }
-    groups.get(key).push(offer);
+    groups.get(offer.group).push(offer);
+    for (const t of offer.boundaries) {
+      nextPriceChange = nextPriceChange === null ? t : Math.min(nextPriceChange, t);
+    }
   }
 
   const records = [];
@@ -313,7 +449,7 @@ export function buildRecords(offers, cfg, index) {
     const cheapest = list.reduce((a, b) => (b.current < a.current ? b : a));
     const min = cheapest.current;
     const max = Math.max(...list.map((o) => o.current));
-    const stock = list.some((o) => o.stock === 'instock') ? 'instock' : list.some((o) => o.stock === 'onbackorder') ? 'onbackorder' : 'outofstock';
+    const stock = combineStock(list.map((o) => o.stock));
     const categoryId = index ? index.resolve(lead.productType, lead.link) : null;
     if (categoryId === null) {
       unmatchedCategories++;
@@ -331,7 +467,9 @@ export function buildRecords(offers, cfg, index) {
       currency: lead.currency,
       ...(min !== max ? { price_range: { min, max } } : {}),
       on_sale: list.some((o) => o.onSale),
-      in_stock: stock !== 'outofstock',
+      // WooCommerce's meaning: can be ordered now (backorders included). stock_status says which.
+      in_stock: stock === 'instock' || stock === 'onbackorder',
+      stock_status: stock,
       purchasable: max > 0,
       short_description: lead.description.slice(0, 320),
       categories: category ? [{ id: category.id, name: stripHtml(category.name), slug: String(category.slug ?? '') }] : [],
@@ -346,6 +484,25 @@ export function buildRecords(offers, cfg, index) {
     ]
       .filter(([, terms]) => terms.length)
       .map(([n, terms]) => ({ name: n, terms }));
+    const variants = list.map((o) => ({
+      id: o.id,
+      title: o.title,
+      text: fold([o.title, ...Object.values(o.attributes), ...o.codes].join(' ')),
+      color: fold(o.attributes.color ?? ''),
+      size: fold(o.attributes.size ?? ''),
+      material: fold(o.attributes.material ?? ''),
+      priceMin: Math.round(o.current * scale),
+      priceMax: Math.round(o.current * scale),
+      regularMinor: Math.round(o.regular * scale),
+      onSale: o.onSale,
+      stockStatus: o.stock,
+      sku: o.codes[0] ?? null,
+      url: o.link ?? null,
+      image: o.images[0] ?? null,
+      attributes: o.attributes,
+      price: o.current,
+      regular: o.regular,
+    }));
     const detail = {
       ...summary,
       description: lead.description.slice(0, 2400),
@@ -353,28 +510,31 @@ export function buildRecords(offers, cfg, index) {
       images: [...new Set(lead.images)].slice(0, MAX_IMAGES),
       ...(variable
         ? {
-            variants: list.slice(0, MAX_VARIANTS).map((o) => ({
-              id: o.id,
-              name: o.title,
-              url: o.link ?? null,
-              price: o.current,
-              regular_price: o.regular,
-              in_stock: o.stock !== 'outofstock',
-              attributes: o.attributes,
-              image: o.images[0] ?? null,
+            variants: variants.slice(0, MAX_VARIANTS_IN_DETAIL).map((v) => ({
+              id: v.id,
+              name: v.title,
+              url: v.url,
+              price: v.price,
+              regular_price: v.regular,
+              in_stock: v.stockStatus === 'instock' || v.stockStatus === 'onbackorder',
+              stock_status: v.stockStatus,
+              attributes: v.attributes,
+              image: v.image,
             })),
           }
         : {}),
     };
     const codes = [...new Set(list.flatMap((o) => o.codes))];
+    const categoryPath = categoryId !== null ? index.path(categoryId) : '';
     records.push({
       id,
       slug,
       skus: codes,
       offerIds: variable ? list.map((o) => o.id) : [],
-      searchText: fold([name, ...new Set(list.map((o) => o.title)), ...codes, ...attributeValues].join(' ')),
+      baseText: fold([name, lead.brand ?? ''].join(' ')),
       nameSort: fold(name),
       categoryIds: categoryId !== null ? [categoryId] : [],
+      googleCategory: lead.googleCategory,
       priceMin: Math.round(min * scale),
       priceMax: Math.round(max * scale),
       onSale: summary.on_sale,
@@ -384,9 +544,11 @@ export function buildRecords(offers, cfg, index) {
       inSearch: true,
       popularityRank: null,
       dateRank: null,
+      variants,
+      embedText: [name, categoryPath, ...attributes.map((a) => `${a.name}: ${a.terms.slice(0, 12).join(', ')}`), lead.description.slice(0, 400)].filter(Boolean).join('\n'),
       summary,
       detail,
     });
   }
-  return { records, unmatchedCategories };
+  return { records, unmatchedCategories, nextPriceChange };
 }

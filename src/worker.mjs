@@ -5,18 +5,36 @@
  * The Worker should only be bound to the routes it serves (see `listRoutes`). Anything else that
  * reaches it is passed through to the origin unchanged.
  *
- * With `catalog.mirror.enabled`, the tools read a D1 copy of the catalog and the `scheduled` handler (a
- * cron trigger, see `npm run routes`) keeps it in sync with the store.
+ * With a catalog copy (catalog.source 'feed' or 'store-api'), the tools read D1 and the `scheduled` handler
+ * (a cron trigger, see `npm run routes`) keeps it in sync with the store. The copy also serves the UCP catalog
+ * endpoint (/ucp/mcp, profile at /.well-known/ucp) and, with an ADMIN_KEY secret, two operator endpoints:
+ * POST /mcp/sync (run a sync now) and GET /mcp/status (freshness and sync health, for alerting).
  */
 import { normalizeConfig } from './config.mjs';
 import { buildDocuments } from './documents.mjs';
 import { createMcpHandler } from './mcp.mjs';
 import { createMirror } from './mirror.mjs';
+import { createSemantic } from './semantic.mjs';
 import { createStoreApi } from './store-api.mjs';
 import { syncCatalog } from './sync.mjs';
 import { buildTools } from './tools.mjs';
+import { buildUcpTools, UCP_PATHS } from './ucp.mjs';
+import { VERSION } from './version.mjs';
 
 const MCP_PATHS = ['/mcp', '/mcp/'];
+const ADMIN_PATHS = { '/mcp/sync': 'POST', '/mcp/status': 'GET' };
+const UCP_INSTRUCTIONS =
+  'Universal Commerce Protocol (2026-08-25) catalog endpoint: search_catalog, lookup_catalog, get_product. Read-only; no cart or checkout – send buyers to the product URL. Every call needs arguments.meta["ucp-agent"].profile. Amounts are ISO 4217 minor units.';
+
+/** Compares two strings in time independent of where they differ. */
+async function sameSecret(a, b) {
+  const [x, y] = await Promise.all([a, b].map(async (v) => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(v))))));
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) {
+    diff |= x[i] ^ y[i];
+  }
+  return diff === 0;
+}
 
 function serveStatic(request, body, contentType) {
   const headers = (cacheControl) => ({
@@ -85,11 +103,14 @@ function assemble(rawConfig, deps = {}) {
     ...(deps.breakerCooldownMs ? { breakerCooldownMs: deps.breakerCooldownMs } : {}),
   });
   const mirror = cfg.catalog.mirror.enabled ? createMirror(cfg, deps.now ? { now: deps.now } : {}) : null;
-  const tools = buildTools(cfg, api, mirror);
+  const semantic = cfg.semantic.enabled ? (deps.semantic ?? createSemantic(cfg)) : null;
+  const tools = buildTools(cfg, api, mirror, semantic);
+  const ucpTools = cfg.ucp.enabled && mirror ? buildUcpTools(cfg, mirror) : [];
   const docs = buildDocuments(cfg, tools);
   const sink = deps.log ?? ((line) => console.log(line));
   const log = makeLogger(cfg, sink);
-  return { cfg, fetchImpl, tools, docs, sink, mcp: createMcpHandler(cfg, tools, log) };
+  const ucpMcp = ucpTools.length ? createMcpHandler({ ...cfg, server: { ...cfg.server, name: `${cfg.server.name}-ucp`, instructions: UCP_INSTRUCTIONS } }, ucpTools, log) : null;
+  return { cfg, fetchImpl, tools, ucpTools, docs, sink, mirror, semantic, mcp: createMcpHandler(cfg, tools, log), ucpMcp };
 }
 
 /** What a tool sees of the request: waitUntil for cache writes, env for the D1 binding. */
@@ -112,12 +133,75 @@ function runtime(env, ctx) {
  *            scheduled(controller: ScheduledController, env: object, ctx: ExecutionContext): Promise<object|undefined>}}
  */
 export function createWorker(config, deps = {}) {
-  const { cfg, fetchImpl, docs, mcp, sink } = assemble(config, deps);
+  const { cfg, fetchImpl, docs, mcp, ucpMcp, sink, mirror, semantic } = assemble(config, deps);
+  const now = deps.now ?? (() => Date.now());
+
+  async function runSync(env) {
+    const db = env?.[cfg.catalog.mirror.binding];
+    const result = db
+      ? await syncCatalog({ cfg, db, env, fetch: fetchImpl, semantic, ...(deps.now ? { now: deps.now } : {}), ...(deps.sync ?? {}) })
+      : { ok: false, error: `D1 binding "${cfg.catalog.mirror.binding}" is missing` };
+    sink(JSON.stringify({ mcp_edge: 1, event: 'catalog_sync', ...result }));
+    return result;
+  }
+
+  async function admin(request, env, pathname) {
+    const json = (status, body) => new Response(JSON.stringify(body, null, 2), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+    if (!mirror || !env?.ADMIN_KEY) {
+      return json(404, { error: 'not found' });
+    }
+    if (request.method !== ADMIN_PATHS[pathname]) {
+      return json(405, { error: `use ${ADMIN_PATHS[pathname]}` });
+    }
+    if (!(await sameSecret(request.headers.get('Authorization') ?? '', `Bearer ${env.ADMIN_KEY}`))) {
+      return json(401, { error: 'unauthorized' });
+    }
+    if (pathname === '/mcp/sync') {
+      const result = await runSync(env);
+      return json(result.ok ? 200 : result.skipped ? 409 : 502, result);
+    }
+    const meta = await mirror.status({ env });
+    const dataAsOf = Number(meta.data_as_of) || null;
+    const ageMinutes = dataAsOf ? Math.round((now() - dataAsOf) / 60_000) : null;
+    const fresh = ageMinutes !== null && ageMinutes <= cfg.catalog.mirror.maxAgeMinutes;
+    const failures = Number(meta.consecutive_failures ?? 0);
+    const iso = (v) => (Number(v) ? new Date(Number(v)).toISOString() : null);
+    let last = null;
+    try {
+      last = meta.last_result ? JSON.parse(meta.last_result) : null;
+    } catch {
+      last = null;
+    }
+    return json(200, {
+      version: VERSION,
+      source: cfg.catalog.source,
+      healthy: fresh && failures < 2,
+      fresh,
+      data_as_of: iso(meta.data_as_of),
+      age_minutes: ageMinutes,
+      max_age_minutes: cfg.catalog.mirror.maxAgeMinutes,
+      products: Number(meta.products ?? 0),
+      checked_at: iso(meta.checked_at),
+      last_success_at: iso(meta.last_success_at),
+      last_attempt_at: iso(meta.last_attempt_at),
+      consecutive_failures: failures,
+      last_error: meta.last_error || null,
+      feed_build: meta.feed_build || null,
+      last_result: last,
+    });
+  }
+
   return {
     async fetch(request, env, ctx) {
       const { pathname } = new URL(request.url);
       if (MCP_PATHS.includes(pathname)) {
         return mcp(request, runtime(env, ctx));
+      }
+      if (ucpMcp && UCP_PATHS.includes(pathname)) {
+        return ucpMcp(request, runtime(env, ctx));
+      }
+      if (Object.hasOwn(ADMIN_PATHS, pathname)) {
+        return admin(request, env, pathname);
       }
       const doc = docs.routes.get(pathname);
       if (doc) {
@@ -128,15 +212,7 @@ export function createWorker(config, deps = {}) {
 
     /** Cron trigger: refreshes the catalog mirror. One JSON log line per run. */
     async scheduled(_controller, env, _ctx) {
-      if (!cfg.catalog.mirror.enabled) {
-        return undefined;
-      }
-      const db = env?.[cfg.catalog.mirror.binding];
-      const result = db
-        ? await syncCatalog({ cfg, db, env, fetch: fetchImpl, ...(deps.now ? { now: deps.now } : {}), ...(deps.sync ?? {}) })
-        : { ok: false, error: `D1 binding "${cfg.catalog.mirror.binding}" is missing` };
-      sink(JSON.stringify({ mcp_edge: 1, event: 'catalog_sync', ...result }));
-      return result;
+      return cfg.catalog.mirror.enabled ? runSync(env) : undefined;
     },
   };
 }
@@ -145,8 +221,8 @@ export function createWorker(config, deps = {}) {
  * The exact paths this config serves.
  */
 export function listRoutes(config) {
-  const { docs } = assemble(config, { fetch: () => Promise.reject(new Error('offline')), caches: null });
-  return [...docs.routes.keys(), ...MCP_PATHS];
+  const { docs, ucpMcp } = assemble(config, { fetch: () => Promise.reject(new Error('offline')), caches: null });
+  return [...docs.routes.keys(), ...MCP_PATHS, ...(ucpMcp ? UCP_PATHS : [])];
 }
 
 /**
@@ -156,6 +232,6 @@ export function listRoutes(config) {
  * happen to share a prefix (e.g. "/llms.txt.bak") reach the Worker too and are passed through untouched.
  */
 export function routePatterns(config, host = new URL(normalizeConfig(config).siteUrl).hostname) {
-  const paths = listRoutes(config).filter((path) => path !== '/mcp/');
+  const paths = listRoutes(config).filter((path) => path !== '/mcp/' && path !== '/ucp/mcp/');
   return paths.map((path) => `${host}${path}*`);
 }
