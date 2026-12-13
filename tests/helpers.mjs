@@ -8,7 +8,7 @@ import { createWorker } from '../src/worker.mjs';
 export const SITE = 'https://shop.example.com';
 
 /** The example config in live mode (every tool call reads the Store API): the 3.x behaviour under test. */
-export const liveConfig = { ...exampleConfig, catalog: { ...exampleConfig.catalog, source: 'live', mirror: undefined } };
+export const liveConfig = { ...exampleConfig, catalog: { ...exampleConfig.catalog, source: 'live', mirror: undefined }, ucp: { enabled: false } };
 export const STORE = `${SITE}/wp-json/wc/store/v1`;
 
 export function product(id, name, priceMinor, extra = {}) {

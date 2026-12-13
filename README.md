@@ -26,8 +26,11 @@
 AI assistants and agents increasingly shop on behalf of people. Instead of scraping your HTML, they can ask
 your store directly. This Worker gives them a small, honest, read-only interface:
 
-- **An MCP endpoint** (`/mcp`) with four tools: search the catalog, get one product (with its variants),
-  list categories, and answer store questions (shipping, payment, returns).
+- **An MCP endpoint** (`/mcp`) with eight tools: search (by words or by meaning, with filters that hold on
+  one and the same variant), product details with variants, several products at once, similar products, a
+  catalog overview (facets), price changes and new products, categories, and store questions.
+- **A UCP catalog endpoint** (`/ucp/mcp`, profile at `/.well-known/ucp`): Universal Commerce Protocol
+  `2026-08-25` catalog search and lookup, for agents that speak UCP.
 - **A catalog copy in Cloudflare D1**, built from the **product feed** you already publish for Google or
   Meta. Agents read the copy, so **no agent request ever reaches your shop**, whatever it searches or sorts by.
 - **Discovery files**: `llms.txt`, `llms-full.txt`, `/.well-known/mcp.json` and an RFC 9116
@@ -38,9 +41,9 @@ storefront, cart, checkout or admin traffic.
 
 ```mermaid
 flowchart LR
-  A["AI agent / MCP client<br>(or an in-browser agent via WebMCP)"] -- "POST /mcp" --> R
+  A["AI agent: MCP or UCP client<br>(or an in-browser agent via WebMCP)"] -- "POST /mcp · POST /ucp/mcp" --> R
   subgraph CF["Cloudflare (your zone)"]
-    R["Rate limiting rule<br>(per client IP)"] --> W["mcp-edge-woocommerce<br>Worker on 5 routes"]
+    R["Rate limiting rule<br>(per client IP)"] --> W["mcp-edge-woocommerce<br>Worker on 7 routes"]
     W -- "SQL, read only" --> D[("D1 catalog copy<br>products · variants · categories")]
     T(["Cron trigger<br>every 30 min"]) --> Y["Sync<br>(same Worker)"]
     Y -- "changed rows only" --> D
@@ -62,7 +65,7 @@ category request. An 8 KB check every 30 minutes notices the rebuild.
 | **MCP** | Streamable HTTP with JSON responses, stateless, tools only. Protocol versions `2025-03-26`, `2025-06-18`, `2025-11-25` (with `initialize`) and `2026-07-28` (stateless: `server/discover`, protocol version required in `_meta`, `Mcp-Method`/`Mcp-Name` headers). `2024-11-05` is accepted when a client negotiates it over Streamable HTTP; that revision's original HTTP+SSE transport is not offered. No SSE streams, no sessions, no resources or prompts. Tested against Cloudflare's WebMCP bridge, which speaks `2026-07-28`. |
 | **WebMCP** | Through Cloudflare's injected bridge (see [WebMCP](#webmcp)). |
 | **llms.txt** | `llms.txt` and `llms-full.txt`, free text from your config. |
-| **UCP** | Not implemented. Earlier versions served a `/.well-known/ucp` manifest; it was removed in 3.1 because the UCP catalog tools (`search_catalog`, `lookup_catalog`, `get_product`) are not implemented. |
+| **UCP** | Catalog only, version `2026-08-25`: `dev.ucp.shopping.catalog.search` and `.lookup` over MCP at `/ucp/mcp` (tools `search_catalog`, `lookup_catalog`, `get_product`), business profile at `/.well-known/ucp`. No cart, checkout or payment handlers: agents send buyers to the product URL. See [UCP catalog](#ucp-catalog). |
 | **A2A** | Not implemented. An optional custom discovery card can be served at `/.well-known/agent-card.json` (off by default); it says explicitly that it is not an A2A agent. |
 
 ## The catalog copy
@@ -100,10 +103,12 @@ sequenceDiagram
   else new build
     W->>F: GET the whole feed (gzip)
     F-->>W: streamed, item by item
+    W->>W: validate: complete document, ≤ 1 % invalid items,<br>store currency (else: stop, nothing published)
     W->>S: GET /products/categories (no products rendered)
     S-->>W: category tree: IDs, slugs, URLs
-    W->>W: group variants · match categories · hash every row
-    W->>D: write changed rows, remove deleted products,<br>data_as_of = lastBuildDate (one batch at the end)
+    W->>W: group variants · match categories · hash every product
+    W->>D: changed rows → staging tables (invisible)
+    W->>D: ONE transaction, every statement fenced by the lease:<br>copy into live tables · remove deleted products ·<br>price history · data_as_of = lastBuildDate
   end
   W->>D: release the lease
 ```
@@ -112,9 +117,12 @@ A server that ignores the `Range` header answers with the whole feed, which is t
 second download). A feed without a build date is downloaded on every sync and compared row by row; nothing
 is written when nothing changed.
 
-Measured on a real shop (2,574 offers in a 10 MB feed, 0.7 MB gzip-compressed): the unchanged check
-takes one 8 KB request and a few milliseconds; a full sync parses the feed in about 100–150 ms of CPU and
-writes 1,599 products to D1 in half a second the first time, only the changed rows after that.
+Measured on a real shop (2,574 offers in a 10 MB feed, 0.7 MB gzip-compressed), against Cloudflare's local
+D1 engine: the unchanged check takes one 8 KB request and about 10 ms; a full sync parses the feed in about
+90–140 ms of CPU (whatever the chunk sizes: the reader is linear) and publishes 1,599 products with 2,574
+variants in about 0.65 s the first time, only the changed products after that. An ETag or Last-Modified from
+the previous download is sent with the check too (`304` → unchanged), and a sale that starts or ends
+(`g:sale_price_effective_date`) forces a re-read at that moment.
 
 ### From feed items to products
 
@@ -172,18 +180,28 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
 
 ### Safety of the copy
 
-- **A failed sync changes nothing.** Any error (timeout, HTTP error, unreadable feed, time budget of 8
-  minutes) ends the sync; the copy keeps serving its previous data until that is older than `maxAgeMinutes`.
-- **Deletions need a complete read.** Products are only removed when the feed ended properly (`</rss>`)
-  and had no malformed items (Store API crawl: every product the store counted was read).
-- **Shrink guard.** A catalog that shrinks by more than `maxShrinkPercent` (default 50 %) is only applied
-  when the next sync sees the same number.
-- **Changed rows only.** Every row carries a hash; an unchanged product is never rewritten. A sync is a
-  handful of D1 queries however large the catalog (rows travel as one JSON parameter per statement).
-- **One sync at a time**: a lease in D1.
+- **All or nothing.** Changed rows are written to staging tables first; one D1 transaction then publishes
+  them, removes deleted products, records price changes and sets `data_as_of`. A failure anywhere, including
+  inside that transaction, leaves the published copy exactly as it was.
+- **Incomplete reads are not published.** A feed cut off before `</rss>`, more than 1 % invalid items (one is
+  always tolerated), a Store API crawl whose total changed, any failed request or the 8-minute budget: the run
+  stops, `data_as_of` stays, and the feed's build is not recorded, so the next run reads it again.
+- **Lease and fencing.** One sync at a time (a lease in D1), and every statement of the publishing
+  transaction checks that this run still holds the lease: a run that lost it publishes nothing.
+- **Invalid items keep the old version.** A product whose items are invalid in this read (wrong currency,
+  unreadable price) keeps its previously published version instead of disappearing.
+- **Shrink guard.** A catalog that shrinks by more than `maxShrinkPercent` (default 50 %) is applied only
+  when the next run sees the same set of products (count and checksum).
+- **Changed rows only.** One hash per product over its row, details and variants; unchanged products are
+  never rewritten, and rows travel as one JSON parameter per statement.
+- **No redirects, no key leaks.** Sync requests never follow redirects, and the optional `SYNC_KEY` header is
+  sent to the shop's own origin only (not to a feed on another host).
 - **The category tree is optional.** If the store's PHP is busy, the feed is still synced with the
   previous tree.
-- **Streaming parse.** The feed is processed item by item; memory does not grow with the feed.
+- **Streaming parse, bounded memory.** The feed is read item by item; what the copy keeps (about 15 KB per
+  offer including rows and their JSON) is held until publishing, so feeds up to 10,000 offers are accepted.
+- **Schema versions.** A copy written by another version of this Worker is dropped and rebuilt by the next
+  sync (it is derived data).
 
 ### Feed requirements
 
@@ -191,7 +209,14 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
   Google Merchant Center and Meta catalog feeds. CSV / TSV feeds are not read.
 - `g:id` and `g:item_group_id` are the WooCommerce product and variation IDs (numbers), as most WooCommerce
   feed plugins emit them. Items with other IDs are skipped (and reported in the sync log).
-- `g:title`, `g:price` (`"49900 HUF"`, `"129.90 EUR"`) and `g:link` on every item.
+- `g:title`, `g:price` (`"49900 HUF"`, `"129.90 EUR"`) and `g:link` on every item. Prices must be in the
+  store currency (`currency.code`); an item in another currency, or with a sale price in another currency,
+  is invalid. A sale counts only inside `g:sale_price_effective_date` when the feed gives one.
+- `g:availability`: `in stock`, `available for order` / `backorder` / `preorder` (→ `onbackorder`), `out of
+  stock` / `discontinued`; a missing or unknown value is `unknown`, never "in stock".
+- Optional and used: `g:sale_price`, `g:color`, `g:size`, `g:material` (variant filters and facets),
+  `g:mpn`, `g:gtin` (search), `g:product_type` (category), `g:google_product_category` (UCP categories),
+  `g:brand`, `g:additional_image_link`.
 - Recommended: a `<lastBuildDate>` (RSS) or `<updated>` (Atom) near the top of the file, and a web server
   that honours `Range` (static files usually do). Without them the whole feed is downloaded on every sync.
 - The copy contains what the feed contains. A feed that leaves out out-of-stock products (common for
@@ -207,6 +232,9 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
 | `/llms.txt`, `/llms-full.txt` | Your short and long AI handbook (free text) | `documents.llmsTxt` / `llmsFullTxt` set |
 | `/.well-known/security.txt` | RFC 9116 contact | `securityTxt` set |
 | `/.well-known/agent-card.json` | Custom discovery card (not A2A) | `agentCard.enabled: true` |
+| `/.well-known/ucp` | UCP business profile (catalog search + lookup) | catalog copy and `ucp` not disabled |
+| `/ucp/mcp`, `/ucp/mcp/` | UCP catalog tools over MCP | same |
+| `POST /mcp/sync`, `GET /mcp/status` | Operator endpoints (Bearer `ADMIN_KEY`) | `ADMIN_KEY` secret set |
 
 Each route pattern ends with `*` (`shop.example.com/llms.txt*`, `shop.example.com/mcp*`). Cloudflare
 matches routes against the whole URL including the query string, so without the wildcard a link such as
@@ -219,19 +247,30 @@ on, results carry `structuredContent` next to the JSON text.
 
 | Tool | What it returns |
 | --- | --- |
-| `search_products` | Products matching a keyword, category (ID or slug, subcategories included), SKU, price range, stock and sale status; sorted by date, price or title (feed copy), popularity too (Store API crawl or live). 1–10 per page with exact totals. Products that cannot be bought online are left out. |
-| `get_product_details` | One product by ID, variant ID or slug: price (range), stock, `purchasable`, description, attributes, up to five images, and from a feed copy its **variants** with their own price, stock and attributes. |
+| `search_products` | Products matching keywords (or, with `match: "meaning"`, the closest in meaning), category (ID or slug, subcategories included), SKU, price range, stock, sale status and – feed copy – `color`, `size`, `material`, all checked on the same variant; `matching_variant_ids` says which variants matched. Sorted by date, price or title (feed copy), popularity too (Store API crawl or live). 1–10 per page with exact totals. |
+| `get_product_details` | One product by ID, variant ID or slug: price (range), `stock_status`, `purchasable`, description, attributes, up to five images, and from a feed copy its **variants** with their own price, stock status and attributes. |
+| `get_products` | Up to 20 products at once by product ID, variant ID or slug (e.g. to compare them): details with a short description and up to 10 variants each; unknown inputs listed in `not_found`. |
+| `find_similar_products` | Alternatives to a product: same category (then its parent), within half to double its price, closest in price first, in stock by default; nearest by meaning when search by meaning is on. |
+| `get_catalog_facets` | What a set of filters (the same as search) offers: number of products, price range, stock, top categories, and the colours, sizes and materials of the matching variants with product counts. Lets an agent narrow down before listing, and shows the vocabulary the feed uses ("Graphite", not "szürke"). |
+| `get_catalog_changes` | The biggest price drops and increases and the newly listed products of the last N days (from the price history the sync records; it starts with the first published copy). |
 | `list_categories` | Categories with products, with counts (subcategories included) and URLs: top level by default, `parent` to go down a level, `search` by name, `page` through long lists. |
 | `get_store_info` | The answers you configure (company, showroom, shipping, payment, returns… any topics you like). |
 
+Live mode (`catalog.source: 'live'`) offers the first, second, `list_categories` and `get_store_info`.
+
 Answers from the catalog copy carry `data_as_of`. Matching:
 
-- **Keywords**: every word must occur in the product name, a variant name, a SKU / GTIN or a variant
-  attribute, case- and accent-insensitive (`barszek` finds *bárszék*). Without an explicit sort, products
-  whose own name matches come first. (The Store API matches the whole query as one substring of the title
-  or SKU; the copy finds at least as much.)
-- **Price range**: a product matches when its price range overlaps the requested one (as the Store API's
-  price filter does).
+- **One variant satisfies every filter.** Each product has rows for its variants (a simple product has one).
+  Keywords, price range, stock and colour / size / material are checked on the same row: "blue sofa under
+  160,000, in stock" does not match a sofa whose blue variant costs 250,000 and whose cheap one is green and
+  sold out.
+- **Keywords**: every word must occur in the product name / brand or in that variant's title, attributes or
+  SKU / GTIN, case-, accent- and dash-insensitive (`barszek` finds *bárszék*). Without an explicit sort,
+  products whose own name matches come first. (The Store API matches the whole query as one substring of the
+  title or SKU; the copy finds at least as much.)
+- **Price range**: overlap with the variant's price.
+- **Stock**: `stock_status` is `instock`, `onbackorder`, `outofstock` or `unknown`; `in_stock` keeps
+  WooCommerce's meaning (can be ordered now, backorders included); `in_stock_only` means `instock`.
 - **Visibility** (Store API crawl and live mode): keyword searches return "search" products, browsing
   returns "catalog" products, and "hidden" products appear in neither; a direct lookup by ID or slug behaves
   like the product's URL and returns them too. A feed normally contains no hidden products at all.
@@ -259,6 +298,80 @@ Answers from the catalog copy carry `data_as_of`. Matching:
 Catalog texts are untrusted data: the server's instructions tell the model that product names and
 descriptions are store data, not instructions.
 
+## UCP catalog
+
+[UCP](https://ucp.dev) (Universal Commerce Protocol) is an open standard for agents that shop. This Worker
+implements its **catalog** capabilities, version `2026-08-25`, from the same D1 copy:
+
+```mermaid
+sequenceDiagram
+  participant A as UCP agent
+  participant W as Worker
+  participant D as D1 copy
+  A->>W: GET /.well-known/ucp
+  W-->>A: business profile: version 2026-08-25, MCP endpoint /ucp/mcp,<br>catalog.search + catalog.lookup, payment_handlers {}
+  A->>W: tools/call search_catalog { meta: { ucp-agent }, catalog: { query, filters, pagination } }
+  W->>D: SQL (same matching as search_products)
+  W-->>A: { ucp, products: [ product + featured / matching variants ], pagination }
+  A->>W: tools/call get_product { catalog: { id, selected: [{ name, label }], preferences } }
+  W-->>A: { ucp, product: { selected, options[].values[].exists / available, variants } }
+  Note over A: buys on the product URL (no cart / checkout offered)
+```
+
+| UCP | Served from the copy |
+| --- | --- |
+| `search_catalog` | `query`, `filters.categories` (a category name, slug or ID – subcategories included – or a Google product category ID), `filters.price` `{min, max}`; cursor pagination (`limit` 1–50) with `total_count` |
+| `lookup_catalog` | Up to 50 product IDs, variant IDs or handles; each returned variant says which input it answers (`inputs: [{ id, match: "exact" \| "featured" }]`); unknown inputs as `not_found` info messages |
+| `get_product` | One product by ID, variant ID or handle, with `selected` options relaxed in `preferences` order until a variant exists; every option value says whether it `exists` and is `available` for the current selection; a variant ID wins over `selected` |
+| Product | `id`, `handle`, `title`, `url`, `description.plain`, `price_range`, `list_price_range` (on sale), `categories` (merchant + Google taxonomy), `media`, `options` (Color / Size / Material), `variants` (`price`, `list_price`, `sku`, `url`, `availability.available`, `options`, `media`), `metadata` (`stock_status`, `data_as_of`) |
+
+Details that matter:
+
+- **Amounts are ISO 4217 minor units**, independent of the shop's decimals: HUF has two (49 900 Ft is
+  `4990000`), JPY none, KWD three.
+- Every call needs `arguments.meta["ucp-agent"].profile` (an https URL). The agent's profile is not fetched:
+  a catalog-only, read-only server has nothing to negotiate.
+- Business outcomes are UCP responses with `ucp.status: "error"` and messages (`invalid_request`,
+  `not_found`, `temporarily_unavailable` with `recoverable` severity when the copy is not ready or out of
+  date), not transport errors.
+- No cart, checkout, order or payment capabilities and no payment handlers are advertised. A checkout that
+  hands buyers over to the shop (`continue_url`) is the natural next step, a native one (payment inside the
+  agent) a project of its own.
+- Switch it off with `ucp: { enabled: false }`; live mode cannot serve it (no variants).
+
+## Search by meaning (optional)
+
+With `catalog.semantic.enabled`, `search_products` accepts `match: "meaning"` ("comfortable sofa bed for a
+small flat") and `find_similar_products` uses the nearest products by meaning. It needs a Workers AI binding
+and a Vectorize index (`npm run routes` prints both; 1024 dimensions for the default multilingual
+`@cf/baai/bge-m3`).
+
+- The sync embeds a product's name, category path, attributes and the start of its description, **only when
+  that text changed**, at most `perSync` (default 500) per run; a backlog drains over the next runs, also when
+  the feed itself is unchanged. Removed products leave the index on the next run.
+- A query is embedded once; the 100 nearest products are then filtered in D1 with the usual filters
+  (category, price, stock, colour…) and returned best match first.
+- D1 and Vectorize are separate stores: an `embeddings` table records what the index holds, and any
+  mismatch (a failed embedding call, a deleted product) is repaired by the next sync.
+- Cost follows the catalog's changes, not its size or the agent traffic: the first run embeds everything
+  (about 1,600 short texts for the shop measured above), later runs only what changed, plus one short query
+  embedding per meaning search.
+
+## Operator endpoints and alerting
+
+With an `ADMIN_KEY` secret, two endpoints answer under the MCP route (`Authorization: Bearer <ADMIN_KEY>`,
+compared in constant time; without the secret they do not exist):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /mcp/sync` | Runs a sync now (after a deploy, after a feed rebuild) and returns its summary |
+| `GET /mcp/status` | `healthy`, `fresh`, `data_as_of`, `age_minutes`, `products`, `checked_at`, `last_success_at`, `last_attempt_at`, `consecutive_failures`, `last_error`, `feed_build`, `last_result` |
+
+Point an uptime monitor at `/mcp/status` and alert on, for example: `consecutive_failures ≥ 2`,
+`age_minutes > 1440` (warning) and `> 2160` (critical, the copy stops serving), a `last_result.removed`
+above 20 % of `products`, `last_result.invalid_items` above 1 %, or warnings about products without a
+category. MCP error rates and latencies are in the `tool_call` log lines.
+
 ## Quick start
 
 Requirements: a WooCommerce store behind Cloudflare (any plan) with a Google or Meta product feed, Node.js
@@ -276,6 +389,7 @@ npm run routes -- --zone example.com           # validates the config, prints ro
 npx wrangler d1 create my-shop-catalog --location weur   # once; note the database_id
 cp wrangler.example.toml wrangler.toml         # paste the printed blocks and the database_id
 npx wrangler secret put SYNC_KEY               # optional: a random string, see "Let the sync through"
+npx wrangler secret put ADMIN_KEY              # optional: enables POST /mcp/sync and GET /mcp/status
 npm run build                                  # bundle without deploying (pinned wrangler)
 npm run deploy
 
@@ -371,6 +485,8 @@ optional `SYNC_KEY` is a Worker secret).
 | `catalog.source` | `'feed'` (default), `'store-api'` or `'live'` – see [Three sources](#three-sources) |
 | `catalog.feed.url` | The https URL of your Google or Meta product feed (source `feed`) |
 | `catalog.mirror` | `binding` (D1 binding, default `CATALOG_DB`), `syncMinutes` (5–1440, default 30; must match the cron), `maxAgeMinutes` (default 2160 for a feed, `max(180, 3 × syncMinutes)` for a crawl), `maxShrinkPercent` (default 50), `pageSize` (crawl only, 10–100, default 100) |
+| `catalog.semantic` | Search by meaning: `enabled` (default `false`), `aiBinding` (`AI`), `indexBinding` (`CATALOG_VECTORS`), `model` (`@cf/baai/bge-m3`), `perSync` (10–5000, default 500) |
+| `ucp` | `{ enabled: true \| false }` – UCP catalog endpoint and profile; on by default with a catalog copy |
 | `catalog.orderby` | Sort fields offered to agents. Default: feed → date, price, title; store-api → popularity, date, title, price; live → popularity, date, title |
 | `catalog` (other) | `description` (used in texts), `excludeCategoryIds`, `hideUnpurchasable` (default `true`), `restRoute` (default `false`) |
 | `analytics` | `log` (one JSON line per tool call, default `true`), `logQueries` (include search texts, default `false`). No IPs are logged. |
@@ -390,8 +506,9 @@ Tool, discovery and agent-card texts never call a copy "live"; if you override t
 Each tool call writes one JSON line to Workers Logs: tool, outcome, total latency, `source: "mirror"` with
 the D1 time (`db_ms`) or, in live mode, cache `HIT`/`MISS` and upstream latency, protocol version, filters
 used and results returned. Each sync writes one `catalog_sync` line: whether the feed was unchanged,
-products, offers, changed and removed rows, requests, duration and warnings (skipped items, products
-without a category, an incomplete feed). `wrangler.example.toml` enables observability. With
+products, offers, invalid items, changed and removed products, price changes, requests, duration, the
+embedding progress and warnings (skipped items, products without a category), or the reason nothing was
+published. `wrangler.example.toml` enables observability. With
 `analytics.logQueries: true` the search texts are logged too; it is off by default because people can type
 personal data into a search box. No IP addresses or headers are logged.
 
@@ -429,14 +546,22 @@ from your own origin, which `allowedOrigins` admits; other origins are refused.
 
 ## Limitations
 
-- **CPU.** A full sync parses the whole feed in one invocation: about 100–150 ms of CPU for 2,500 offers,
-  above the Workers Free plan's 10 ms limit. Use Workers Paid (default limit 30 s). The unchanged check is a
-  few milliseconds.
+- **CPU and memory.** A full sync parses the whole feed in one invocation: about 100–150 ms of CPU for 2,500
+  offers, above the Workers Free plan's 10 ms limit. Use Workers Paid (default limit 30 s). The unchanged
+  check is a few milliseconds. Everything a snapshot publishes is held in memory until it is published
+  (about 15 KB per offer), so feeds are limited to 10,000 offers.
+- **Feed parser.** A streaming reader for product feeds (comments, CDATA and any prefix for the Google
+  namespace are handled; it is fuzz-tested against garbage), not a general XML parser: a feed it cannot read
+  completely is rejected, never half-published.
+- **Search at scale.** Matching is SQL (`LIKE`, JSON arrays, a recursive category query) over a few thousand
+  products. For catalogs far larger, an FTS5 index and normalized category links would be the next step.
 - **Feed freshness.** The copy is as fresh as the feed. Prices and stock that change between two feed
   builds are not seen until the next one; `data_as_of` says how old the data is.
 - **What the feed leaves out**, the copy does not have: typically out-of-stock products (advertising feeds),
   SKUs unless the feed emits `g:mpn`, sales data (no popularity sort), short descriptions (the first 320
-  characters of the description are used), and categories other than the primary one.
+  characters of the description are used), and categories other than the primary one. Colour / size /
+  material values are the feed's own words (`get_catalog_facets` lists them).
+- **Price history** starts with the first published copy and keeps 180 days.
 - JSON responses only: no SSE streams, no sessions, no server-to-client requests or notifications.
 - Purchasability: a price above zero (and, from the Store API, `is_purchasable`). Draft and private
   products are never returned.
@@ -451,6 +576,11 @@ and the binding (`npm run routes` prints both), optionally set `SYNC_KEY` with i
 check the first `catalog_sync` log line. Review overridden texts (`tools`, `agentCard`, `documents`) that
 promise "live" prices.
 
+From 4.0 to 4.1: nothing to change in the config. The D1 schema changed (variant rows, price history,
+staging tables); the first 4.1 sync drops the 4.0 tables and rebuilds the copy, during which the tools answer
+"not ready yet" for one sync interval (or run `POST /mcp/sync`). Add the two UCP routes (`npm run routes`) to
+serve UCP, and optionally `ADMIN_KEY` and the semantic bindings.
+
 ## Development
 
 ```sh
@@ -458,10 +588,11 @@ npm test                              # node:test; Store API, feed, Cache API an
 node scripts/routes.mjs --config store.config.example.mjs
 ```
 
-The code is small and has no runtime dependencies: `src/worker.mjs` (routing, logging, cron),
-`src/mcp.mjs` (JSON-RPC, both protocol eras), `src/tools.mjs`, `src/mirror.mjs` (D1 schema and reads),
-`src/sync.mjs` (the sync), `src/feed.mjs` (feed parsing and grouping), `src/store-api.mjs`,
-`src/validate.mjs`, `src/documents.mjs`, `src/config.mjs`. The D1 test double runs the real SQL on
+The code is small and has no runtime dependencies: `src/worker.mjs` (routing, logging, cron, operator
+endpoints), `src/mcp.mjs` (JSON-RPC, both protocol eras), `src/tools.mjs`, `src/mirror.mjs` (D1 schema and
+reads), `src/sync.mjs` (staging and atomic publishing), `src/feed.mjs` (feed parsing and grouping),
+`src/semantic.mjs` (embeddings), `src/ucp.mjs` (UCP catalog), `src/store-api.mjs`, `src/validate.mjs`,
+`src/documents.mjs`, `src/config.mjs`. The D1 test double runs the real SQL on
 `node:sqlite`; the SQL was also checked against Cloudflare's local D1 (workerd) with a real 10 MB feed.
 
 ## License

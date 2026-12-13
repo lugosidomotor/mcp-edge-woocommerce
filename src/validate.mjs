@@ -1,7 +1,8 @@
 /**
  * Server-side validation of MCP tool arguments against the (small) JSON Schema subset the tools use:
  * object with typed properties, `additionalProperties: false`, string enum / maxLength, integer
- * minimum / maximum, boolean.
+ * minimum / maximum, boolean, arrays of those (minItems / maxItems), and plain objects (whose content
+ * the tool checks itself, e.g. UCP requests).
  *
  * Clients usually validate against `inputSchema`, but nothing forces them to, so every call is checked
  * again here. Common model habits are tolerated where the meaning is unambiguous: integers and booleans
@@ -76,6 +77,37 @@ function checkValue(key, spec, raw) {
         return { value: raw === 'true' };
       }
       return { error: `${key} must be true or false (got ${show(raw)})` };
+    }
+    case 'array': {
+      const itemSpec = spec.items ?? { type: 'string' };
+      // Models sometimes send "1,2,3" or a single value for a list.
+      let list = raw;
+      if (typeof raw === 'string' && itemSpec.type !== 'object') {
+        list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      } else if (!Array.isArray(raw)) {
+        list = [raw];
+      }
+      if (spec.minItems !== undefined && list.length < spec.minItems) {
+        return { error: `${key} must have at least ${spec.minItems} item(s)` };
+      }
+      if (spec.maxItems !== undefined && list.length > spec.maxItems) {
+        return { error: `${key} must have at most ${spec.maxItems} items (got ${list.length})` };
+      }
+      const value = [];
+      for (const [i, item] of list.entries()) {
+        const checked = checkValue(`${key}[${i}]`, itemSpec, item);
+        if (checked.error) {
+          return checked;
+        }
+        value.push(checked.value);
+      }
+      return { value };
+    }
+    case 'object': {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { error: `${key} must be a JSON object (got ${show(raw)})` };
+      }
+      return { value: raw };
     }
     default:
       return { error: `${key} uses an unsupported schema type` };

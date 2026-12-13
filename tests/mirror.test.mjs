@@ -322,18 +322,19 @@ test('only changed rows are written; removed products disappear after a complete
   const m = setup({ products });
   const first = await m.sync();
   assert.equal(first.changed, 12);
-  assert.equal(first.details_changed, 12);
 
+  const writes = () => m.db.log.filter((sql) => sql.startsWith('INSERT INTO stage_')).length;
+  const before = writes();
   const again = await m.sync();
   assert.equal(again.changed, 0, 'nothing changed: no product row written');
-  assert.equal(again.details_changed, 0);
+  assert.equal(writes(), before, 'nothing staged');
   assert.equal(again.categories_changed, false);
 
   products[2] = { ...products[2], prices: { ...products[2].prices, price: '119900', sale_price: '119900' }, on_sale: true };
   m.clock.now = T0 + 30 * MIN;
   const third = await m.sync();
   assert.equal(third.changed, 1, 'only the repriced product');
-  assert.equal(third.details_changed, 1);
+  assert.equal(third.price_changes, 1);
   const sofa = await m.call('get_product_details', { id: 3 });
   assert.equal(sofa.data.price, 1199);
   assert.equal(sofa.data.data_as_of, new Date(T0 + 30 * MIN).toISOString());
@@ -342,7 +343,6 @@ test('only changed rows are written; removed products disappear after a complete
   const fourth = await m.sync();
   assert.equal(fourth.removed, 1);
   assert.equal(fourth.products, 11);
-  assert.equal(fourth.details_changed, 0, 'details do not carry rankings');
   assert.equal((await m.call('get_product_details', { id: 12 })).isError, true);
   assert.equal(m.db.rows('SELECT COUNT(*) AS n FROM product_details')[0].n, 11);
 });
@@ -380,7 +380,7 @@ test('a failing request ends the sync; the copy keeps its content and the error 
   assert.equal(meta.lease, undefined, 'lease released');
 });
 
-test('an incomplete crawl (store total changed) updates rows but removes nothing', async () => {
+test('an incomplete crawl (store total changed) publishes nothing', async () => {
   const products = mirrorCatalog();
   let lie = false;
   const m = setup({
@@ -396,24 +396,31 @@ test('an incomplete crawl (store total changed) updates rows but removes nothing
   });
   await m.sync();
   products.pop();
+  products[0] = { ...products[0], prices: { ...products[0].prices, price: '1', sale_price: '1' } };
   lie = true;
+  m.clock.now = T0 + 30 * MIN;
   const result = await m.sync();
-  assert.equal(result.ok, true);
-  assert.equal(result.removed, 0);
-  assert.match(result.warnings[0], /incomplete crawl/);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /incomplete crawl \(the store counted 13 products, 11 were read\); nothing published/);
+  const r = await m.call('search_products', {});
+  assert.equal(r.data.data_as_of, new Date(T0).toISOString(), 'data_as_of unchanged');
+  assert.equal(m.db.rows('SELECT COUNT(*) AS n FROM products')[0].n, 12, 'nothing removed or rewritten');
 });
 
-test('a malformed product is skipped, the rest is synced, nothing is removed', async () => {
+test('one malformed product keeps its previous version; deletions still apply', async () => {
   const products = mirrorCatalog();
   const m = setup({ products });
   await m.sync();
   products[1] = { ...products[1], name: null };
   products.pop();
   const result = await m.sync();
-  assert.equal(result.ok, true);
-  assert.equal(result.removed, 0);
-  assert.match(result.warnings[0], /1 malformed product\(s\) skipped \(2\)/);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.removed, 1, 'product 12 was deleted in the shop');
+  assert.match(result.warnings[0], /1 malformed product\(s\) skipped \(2\); they keep their previous version/);
   assert.equal((await m.call('get_product_details', { id: 2 })).data.name, 'Nordic Oak Table', 'previous version kept');
+  products[2] = { ...products[2], name: null };
+  const two = await m.sync();
+  assert.equal(two.ok, false, 'two of eleven malformed: more than 1 %');
 });
 
 test('a running sync holds a lease; a second one is skipped', async () => {
@@ -437,7 +444,7 @@ test('a D1 failure during a tool call is a retryable error', async () => {
 
 test('the scheduled handler does nothing when the mirror is off', async () => {
   const store = mockStore();
-  const worker = createWorker({ ...exampleConfig, catalog: { source: 'live' } }, { fetch: store.fetch, caches: null, log: () => {} });
+  const worker = createWorker({ ...exampleConfig, catalog: { source: 'live' }, ucp: { enabled: false } }, { fetch: store.fetch, caches: null, log: () => {} });
   assert.equal(await worker.scheduled({}, {}, {}), undefined);
   assert.equal(store.calls.length, 0);
 });
@@ -461,7 +468,7 @@ test('mirror config: defaults, validation and the cron expression', () => {
   const cfg = normalizeConfig(mirrorConfig({ pageSize: undefined }));
   assert.deepEqual({ ...cfg.catalog.mirror }, { enabled: true, binding: 'CATALOG_DB', syncMinutes: 30, maxAgeMinutes: 180, pageSize: 100, maxShrinkPercent: 50 });
   assert.equal(normalizeConfig(exampleConfig).catalog.mirror.maxAgeMinutes, 2160, 'a feed copy may be a day old');
-  assert.equal(normalizeConfig({ ...exampleConfig, catalog: { source: 'live' } }).catalog.mirror.enabled, false);
+  assert.equal(normalizeConfig({ ...exampleConfig, catalog: { source: 'live' }, ucp: { enabled: false } }).catalog.mirror.enabled, false);
   assert.throws(() => normalizeConfig(mirrorConfig({ enabled: true })), /catalog\.mirror\.enabled was replaced by catalog\.source/);
   assert.throws(() => normalizeConfig({ ...exampleConfig, catalog: { ...exampleConfig.catalog, orderby: ['popularity'] } }), /'popularity' needs sales data/);
   assert.throws(() => normalizeConfig(mirrorConfig({ syncMinutes: 7 })), /syncMinutes must be one of/);

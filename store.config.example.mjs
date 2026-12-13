@@ -64,6 +64,9 @@ export default {
       // Store API crawl only: products per request (10–100).
       // pageSize: 100,
     },
+    // Search by meaning (optional): Workers AI embeddings in a Vectorize index. Needs the [ai] and [[vectorize]]
+    // bindings `npm run routes` prints. Only changed products are embedded, at most perSync per run.
+    // semantic: { enabled: true, aiBinding: 'AI', indexBinding: 'CATALOG_VECTORS', model: '@cf/baai/bge-m3', perSync: 500 },
     // Sort fields offered to agents. Default: feed → date, price, title (a feed has no sales data);
     // store-api → popularity, date, title, price; live → popularity, date, title (price sorting is opt-in in
     // live mode: on some stores an uncached price-sorted Store API query runs for a minute or more).
@@ -72,6 +75,9 @@ export default {
     // you observe the Worker's own requests being counted by an edge rate limit on /wp-json/wc/store/.
     restRoute: false,
   },
+
+  // UCP catalog (search + lookup) at /ucp/mcp, profile at /.well-known/ucp. On by default with a catalog copy.
+  ucp: { enabled: true },
 
   // One JSON log line per tool call (Workers Logs). Search texts only with logQueries. No IPs are logged.
   analytics: { log: true, logQueries: false },

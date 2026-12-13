@@ -52,6 +52,12 @@ async function tool(name, toolArgs) {
 
 const meta = await fetch(`${base}/.well-known/mcp.json`);
 check(meta.ok && /json/.test(meta.headers.get('content-type') || ''), 'GET /.well-known/mcp.json', `HTTP ${meta.status}`);
+const discovery = meta.ok ? await meta.clone().json().catch(() => null) : null;
+if (discovery?.ucp) {
+  const ucp = await fetch(`${base}/.well-known/ucp`);
+  const profile = ucp.ok ? await ucp.json().catch(() => null) : null;
+  check(profile?.ucp?.version && profile.ucp.services?.['dev.ucp.shopping']?.[0]?.endpoint, 'GET /.well-known/ucp (UCP profile)', profile ? `version ${profile.ucp.version}` : `HTTP ${ucp.status}`);
+}
 const get = await fetch(`${base}/mcp`, { headers: { Accept: 'text/event-stream' } });
 check(get.status === 405, 'GET /mcp → 405 (no SSE stream)', `HTTP ${get.status}`);
 

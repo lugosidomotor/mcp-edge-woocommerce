@@ -155,8 +155,27 @@ export function normalizeConfig(raw) {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(binding))) {
     errors.push('catalog.mirror.binding must be the D1 binding name from wrangler.toml, e.g. "CATALOG_DB"');
   }
-  if (raw.ucp !== undefined) {
-    errors.push('ucp: the /.well-known/ucp manifest was removed in 3.1 – it advertised UCP catalog capabilities this server does not implement. Delete the ucp section.');
+  const semantic = isObject(catalog.semantic) ? catalog.semantic : {};
+  if (semantic.enabled === true && source === 'live') {
+    errors.push("catalog.semantic needs a catalog copy (catalog.source 'feed' or 'store-api')");
+  }
+  for (const key of ['aiBinding', 'indexBinding']) {
+    if (semantic[key] !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(semantic[key]))) {
+      errors.push(`catalog.semantic.${key} must be a binding name from wrangler.toml`);
+    }
+  }
+  const perSync = semantic.perSync ?? 500;
+  if (!Number.isInteger(perSync) || perSync < 10 || perSync > 5000) {
+    errors.push('catalog.semantic.perSync must be an integer between 10 and 5000');
+  }
+  // UCP catalog (search + lookup) is served from the catalog copy; off in live mode (no variants there).
+  const ucp = raw.ucp === undefined ? {} : raw.ucp;
+  if (!isObject(ucp)) {
+    errors.push('ucp must be an object, e.g. { enabled: true }');
+  } else if (ucp.enabled === true && source === 'live') {
+    errors.push("ucp needs a catalog copy (catalog.source 'feed' or 'store-api'): UCP products carry variants, which live mode does not read");
+  } else if (ucp.manifest !== undefined || ucp.capabilities !== undefined) {
+    errors.push('ucp: the 3.0 manifest options are gone; UCP is now generated from the catalog copy. Use ucp: { enabled: true | false }.');
   }
 
   if (raw.storeInfo !== undefined && (!isObject(raw.storeInfo) || !Object.keys(raw.storeInfo).length)) {
@@ -219,5 +238,13 @@ export function normalizeConfig(raw) {
     agentCard: isObject(raw.agentCard) && raw.agentCard.enabled === true ? raw.agentCard : null,
     discovery: isObject(raw.discovery) ? raw.discovery : {},
     analytics: { log: raw.analytics?.log !== false, logQueries: raw.analytics?.logQueries === true },
+    semantic: Object.freeze({
+      enabled: semantic.enabled === true && source !== 'live',
+      aiBinding: semantic.aiBinding ?? 'AI',
+      indexBinding: semantic.indexBinding ?? 'CATALOG_VECTORS',
+      model: semantic.model ?? '@cf/baai/bge-m3',
+      perSync,
+    }),
+    ucp: Object.freeze({ enabled: isObject(ucp) && source !== 'live' && ucp.enabled !== false }),
   });
 }

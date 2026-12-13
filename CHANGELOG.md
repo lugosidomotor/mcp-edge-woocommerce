@@ -1,5 +1,55 @@
 # Changelog
 
+## [4.1.0] – 2026-12-14
+
+New capabilities of the catalog copy, a UCP catalog endpoint, and the fixes of an external review of 4.0.
+
+### Fixed (review of 4.0)
+
+- **Atomic publishing.** A sync used to write products in several batches before setting `data_as_of`; a
+  failure in between left a mix of old and new rows. Changed rows now go to staging tables and one D1
+  transaction publishes everything; a failure anywhere leaves the published copy as it was.
+- **Incomplete reads publish nothing.** A cut-off feed, more than 1 % invalid items (one is tolerated) or an
+  unstable Store API crawl no longer update rows or `data_as_of`, and the feed build is not recorded, so the
+  next run reads the same build again. `checked_at`, `last_attempt_at`, `last_success_at` and `data_as_of`
+  are kept apart.
+- **Unknown availability is `unknown`**, not "in stock". New `stock_status` field everywhere (`instock`,
+  `onbackorder`, `outofstock`, `unknown`); `in_stock` keeps WooCommerce's meaning.
+- **Currency validation.** Feed prices must be in the store currency, a sale price in the same currency;
+  amounts must be finite and fit in safe integers. `g:sale_price_effective_date` is honoured, and the moment
+  a sale starts or ends forces a re-read.
+- **No redirects, no key leaks.** Sync requests use `redirect: 'manual'` and refuse 3xx answers; `SYNC_KEY`
+  is sent to the shop's own origin only.
+- **Variant-level matching.** Keywords, price, stock and colour / size / material are checked on one and the
+  same variant (new `product_variants` table); results say which variants matched.
+- **Lease fencing.** Every statement of the publishing transaction checks the lease: a run that lost it
+  publishes nothing.
+- **Shrink guard with a checksum** of the product set, not just the count.
+- **Feed reader**: XML comments, `</item>` inside CDATA and any prefix bound to the Google namespace are
+  handled; fuzz-tested; linear in the feed size whatever the chunk sizes (a single-chunk body was quadratic).
+- Memory: offers are compacted while streaming; feeds are limited to 10,000 offers (README states why).
+- ETag / Last-Modified are sent with the change check (`304` → unchanged).
+
+### Added
+
+- Tools: `get_products` (up to 20 at once), `find_similar_products`, `get_catalog_facets` (count, price range,
+  stock, categories, colours / sizes / materials with counts), `get_catalog_changes` (price drops, increases,
+  new products from a 180-day price history). `search_products` gains `color`, `size`, `material` and
+  `matching_variant_ids`.
+- **Search by meaning** (optional, `catalog.semantic`): Workers AI embeddings (`@cf/baai/bge-m3`) in
+  Vectorize; only changed products are embedded, at most `perSync` per run; `match: "meaning"` in
+  `search_products`, nearest neighbours in `find_similar_products`.
+- **UCP catalog** (`2026-08-25`): `/.well-known/ucp` profile and `/ucp/mcp` with `search_catalog`,
+  `lookup_catalog` and `get_product` (variant selection with relaxation, `exists` / `available` per option
+  value), ISO 4217 minor-unit amounts, UCP error responses. No cart or checkout. On by default with a catalog
+  copy (`ucp: { enabled: false }` to switch off).
+- **Operator endpoints** with an `ADMIN_KEY` secret: `POST /mcp/sync` (sync now) and `GET /mcp/status`
+  (health, freshness, consecutive failures, last result) for alerting.
+- Tool results above 512 KB are refused with a clear message instead of being sent.
+- D1 schema versioning: a copy from another version is dropped and rebuilt by the next sync.
+- README: variant-level matching, atomic publishing in the sync diagram, UCP (with a diagram), search by
+  meaning, operator endpoints and suggested alerts.
+
 ## [4.0.0] – 2026-12-13
 
 Agents no longer reach the shop. The tools read a copy of the catalog in Cloudflare D1, built from the
