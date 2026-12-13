@@ -3,15 +3,18 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import exampleConfig from '../store.config.example.mjs';
 import { listRoutes, routePatterns } from '../src/worker.mjs';
+import { SUPPORTED_VERSIONS } from '../src/mcp.mjs';
 import { VERSION } from '../src/version.mjs';
 import { makeWorker, SITE } from './helpers.mjs';
 
 const get = async (worker, path, init) => worker.fetch(new Request(`${SITE}${path}`, init), {}, {});
 
 test('the served routes follow the config', () => {
-  assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/ucp', '/.well-known/agent-card.json', '/.well-known/mcp.json', '/mcp', '/mcp/']);
+  assert.deepEqual(listRoutes(exampleConfig), ['/llms.txt', '/llms-full.txt', '/.well-known/security.txt', '/.well-known/mcp.json', '/mcp', '/mcp/']);
   const bare = { siteUrl: SITE, brand: 'Bare', currency: { code: 'EUR', minorUnit: 2 } };
-  assert.deepEqual(listRoutes(bare), ['/.well-known/agent-card.json', '/.well-known/mcp.json', '/mcp', '/mcp/']);
+  assert.deepEqual(listRoutes(bare), ['/.well-known/mcp.json', '/mcp', '/mcp/']);
+  const withCard = { ...exampleConfig, agentCard: { enabled: true } };
+  assert.ok(listRoutes(withCard).includes('/.well-known/agent-card.json'));
 });
 
 test('route patterns end with a wildcard so query strings still match', () => {
@@ -20,8 +23,6 @@ test('route patterns end with a wildcard so query strings still match', () => {
     'shop.example.com/llms.txt*',
     'shop.example.com/llms-full.txt*',
     'shop.example.com/.well-known/security.txt*',
-    'shop.example.com/.well-known/ucp*',
-    'shop.example.com/.well-known/agent-card.json*',
     'shop.example.com/.well-known/mcp.json*',
     'shop.example.com/mcp*',
   ]);
@@ -35,8 +36,6 @@ test('requests with a query string are served; other paths sharing a prefix pass
   const doc = await get(worker, '/llms.txt?utm_source=chatgpt.com');
   assert.equal(doc.status, 200);
   assert.match(await doc.text(), /^# Example Living/);
-  const discovery = await get(worker, '/mcp/?ref=x');
-  assert.equal((await discovery.json()).name, 'example-living-catalog-mcp');
   const rpc = await worker.fetch(new Request(`${SITE}/mcp?client=test`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"ping"}' }), {}, {});
   assert.deepEqual((await rpc.json()).result, {});
   assert.equal(await (await get(worker, '/llms.txt.bak')).text(), 'origin:/llms.txt.bak');
@@ -50,8 +49,7 @@ test('llms.txt documents are rendered from the config', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Content-Type'), 'text/plain; charset=utf-8');
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
-  const text = await res.text();
-  assert.match(text, /^# Example Living \(shop\.example\.com\)/);
+  assert.match(await res.text(), /^# Example Living \(shop\.example\.com\)/);
   assert.match(await (await get(worker, '/llms-full.txt')).text(), /Last updated: 2026-12-13/);
 });
 
@@ -63,23 +61,27 @@ test('security.txt follows RFC 9116', async () => {
   );
 });
 
-test('UCP manifest, agent card and MCP discovery point at the right endpoints', async () => {
+test('mcp.json describes exactly what the server does', async () => {
   const { worker } = makeWorker();
-  const ucp = await (await get(worker, '/.well-known/ucp')).json();
-  assert.equal(ucp.ucp.services['dev.ucp.shopping'].mcp.endpoint, 'https://shop.example.com/mcp');
-  assert.equal(ucp.ucp.services['dev.ucp.shopping'].rest.catalog_products, 'https://shop.example.com/wp-json/wc/store/v1/products');
-  assert.equal(ucp.merchant.legal_name, 'Example Living GmbH');
-
-  const card = await (await get(worker, '/.well-known/agent-card.json')).json();
-  assert.equal(card.mcpEndpoint, 'https://shop.example.com/mcp');
-  assert.equal(card.version, VERSION);
-  assert.equal(card.provider.organization, 'Example Living GmbH');
-  assert.deepEqual(Object.keys(card.links), ['llms_txt', 'llms_full_txt', 'mcp_discovery', 'ucp_manifest', 'faq', 'contact']);
-  assert.deepEqual(card.skills.map((s) => s.id), ['product-search', 'category-browse', 'store-info']);
-
   const mcp = await (await get(worker, '/.well-known/mcp.json')).json();
   assert.equal(mcp.transport.endpoint, 'https://shop.example.com/mcp');
+  assert.deepEqual(mcp.protocolVersions, SUPPORTED_VERSIONS);
+  assert.equal(mcp.transport.sessions, false);
   assert.deepEqual(mcp.tools.map((t) => t.name), ['search_products', 'get_product_details', 'list_categories', 'get_store_info']);
+  assert.ok(mcp.tools.every((t) => t.readOnly === true));
+});
+
+test('no UCP manifest and no agent card unless explicitly enabled', async () => {
+  const { worker } = makeWorker();
+  assert.equal(await (await get(worker, '/.well-known/ucp')).text(), 'origin:/.well-known/ucp');
+  assert.equal(await (await get(worker, '/.well-known/agent-card.json')).text(), 'origin:/.well-known/agent-card.json');
+  const enabled = makeWorker({ agentCard: { enabled: true, organization: 'Example Living GmbH', links: { faq: `${SITE}/faq/` } } });
+  const card = await (await get(enabled.worker, '/.well-known/agent-card.json')).json();
+  assert.match(card.notice, /not an A2A/);
+  assert.equal(card.version, VERSION);
+  assert.equal(card.provider.organization, 'Example Living GmbH');
+  assert.deepEqual(Object.keys(card.links), ['llms_txt', 'llms_full_txt', 'mcp_discovery', 'faq']);
+  assert.equal(card.capabilities, undefined, 'no A2A capability claims');
 });
 
 test('static documents answer HEAD and OPTIONS and refuse writes', async () => {
@@ -94,8 +96,7 @@ test('static documents answer HEAD and OPTIONS and refuse writes', async () => {
 });
 
 test('anything else passes through to the origin untouched', async () => {
-  const { worker, store } = makeWorker({ ucp: undefined });
+  const { worker, store } = makeWorker();
   assert.equal(await (await get(worker, '/shop/')).text(), 'origin:/shop/');
-  assert.equal(await (await get(worker, '/.well-known/ucp')).text(), 'origin:/.well-known/ucp', 'a disabled document is not served');
-  assert.equal(store.calls.length, 2);
+  assert.equal(store.calls.length, 1);
 });

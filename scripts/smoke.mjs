@@ -2,16 +2,23 @@
 /**
  * Read-only smoke test against a deployed endpoint:
  *
- *   node scripts/smoke.mjs https://shop.example.com
+ *   node scripts/smoke.mjs https://shop.example.com [--missing-id 2147483647]
  *
- * Checks the discovery documents, the MCP handshake, a real search, and that bad input is reported as a
- * non-retryable tool error. It sends a handful of requests and changes nothing.
+ * About a dozen light requests: discovery, both MCP protocol eras, one popularity-sorted search (never a
+ * price-sorted one – that query can be very slow on some stores), argument validation and error reporting.
+ * It changes nothing. Do not run it in a loop against a production shop.
  */
-const base = (process.argv[2] || '').replace(/\/+$/, '');
-if (!/^https:\/\//.test(base)) {
-  console.error('Usage: node scripts/smoke.mjs https://shop.example.com');
+const args = process.argv.slice(2);
+const base = (args.find((a) => /^https:\/\//.test(a)) || '').replace(/\/+$/, '');
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+};
+if (!base) {
+  console.error('Usage: node scripts/smoke.mjs https://shop.example.com [--missing-id <id that does not exist>]');
   process.exit(1);
 }
+const missingId = Number(option('--missing-id', '2147483647'));
 
 let failures = 0;
 const check = (ok, label, detail = '') => {
@@ -22,54 +29,58 @@ const check = (ok, label, detail = '') => {
 };
 
 let id = 0;
-async function rpc(method, params) {
+async function post(body, headers = {}) {
   const res = await fetch(`${base}/mcp`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify(body),
   });
-  return res.json();
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
 }
-async function tool(name, args) {
-  const body = await rpc('tools/call', { name, arguments: args });
+const rpc = (method, params, headers) => post({ jsonrpc: '2.0', id: ++id, method, params }, headers);
+async function tool(name, toolArgs) {
+  const { body } = await rpc('tools/call', { name, arguments: toolArgs }, { 'MCP-Protocol-Version': '2025-11-25' });
   if (body.error) {
     return { rpcError: body.error };
   }
   const text = body.result.content[0].text;
-  return { isError: body.result.isError, text, data: body.result.isError ? null : JSON.parse(text) };
+  return { isError: body.result.isError, text, data: body.result.structuredContent };
 }
 
-for (const path of ['/.well-known/mcp.json', '/.well-known/agent-card.json']) {
-  const res = await fetch(base + path);
-  check(res.ok && /json/.test(res.headers.get('content-type') || ''), `GET ${path}`, `HTTP ${res.status}`);
+const meta = await fetch(`${base}/.well-known/mcp.json`);
+check(meta.ok && /json/.test(meta.headers.get('content-type') || ''), 'GET /.well-known/mcp.json', `HTTP ${meta.status}`);
+const get = await fetch(`${base}/mcp`, { headers: { Accept: 'text/event-stream' } });
+check(get.status === 405, 'GET /mcp → 405 (no SSE stream)', `HTTP ${get.status}`);
+
+const init = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
+check(init.body?.result?.protocolVersion === '2025-11-25', 'initialize (2025-11-25)', `${init.body?.result?.serverInfo?.name} ${init.body?.result?.serverInfo?.version}`);
+const note = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+check(note.status === 202 && note.body === null, 'notification → 202, no body', `HTTP ${note.status}`);
+
+const list = await rpc('tools/list', {}, { 'MCP-Protocol-Version': '2025-11-25' });
+const tools = list.body?.result?.tools || [];
+check(tools.some((t) => t.name === 'search_products') && tools.every((t) => t.annotations?.readOnlyHint === true), 'tools/list with read-only annotations', tools.map((t) => t.name).join(', '));
+
+const discover = await post(
+  { jsonrpc: '2.0', id: ++id, method: 'server/discover', params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} } } },
+  { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'server/discover' },
+);
+check(discover.body?.result?.resultType === 'complete', 'server/discover (2026-07-28)', (discover.body?.result?.supportedVersions || []).join(', '));
+
+const search = await tool('search_products', { per_page: 20 });
+check(search.isError === false && search.data?.returned > 0, 'search (popularity, 20 per page)', search.isError ? search.text : `${search.data.returned} returned, ${search.data.total_matches} matches`);
+if (search.data) {
+  const bad = search.data.products.filter((p) => !p.purchasable);
+  check(bad.length === 0, 'no non-purchasable products', bad.map((p) => `${p.id}:${p.price}`).join(', '));
 }
-
-const init = await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
-check(Boolean(init.result?.serverInfo?.name), 'initialize', `${init.result?.serverInfo?.name} ${init.result?.serverInfo?.version}`);
-
-const list = await rpc('tools/list');
-const names = (list.result?.tools || []).map((t) => t.name);
-check(names.includes('search_products') && names.includes('get_product_details'), 'tools/list', names.join(', '));
-
-const cheapest = await tool('search_products', { orderby: 'price', order: 'asc', per_page: 5 });
-check(cheapest.isError === false, 'search by price ascending', cheapest.isError ? cheapest.text : `${cheapest.data.total_matches} matches`);
-if (cheapest.data) {
-  const bad = cheapest.data.products.filter((p) => !p.purchasable || !(p.price > 0 || p.price_range?.max > 0));
-  check(bad.length === 0, 'no zero-price / non-purchasable products', bad.map((p) => `${p.id}:${p.price}`).join(', ') || `first price ${cheapest.data.products[0]?.price}`);
-}
-
-const full = await tool('search_products', { per_page: 20 });
-check(full.isError === false && full.data.returned > 0, 'per_page 20 works', full.isError ? full.text : `${full.data.returned} returned`);
 
 const tooMany = await tool('search_products', { per_page: 999 });
-check(tooMany.isError === true && /per_page must be between 1 and 20/.test(tooMany.text) && !/retry\./i.test(tooMany.text), 'per_page 999 → clear validation error', tooMany.text);
-
+check(tooMany.isError === true && /per_page must be between 1 and 20/.test(tooMany.text) && !/Please retry/.test(tooMany.text), 'per_page 999 → validation error', tooMany.text);
 const noArgs = await tool('get_product_details', {});
 check(noArgs.isError === true, 'get_product_details {} → isError: true', noArgs.text);
-
-const missing = await tool('get_product_details', { id: 1 });
-check(missing.isError === true && !/Please retry/.test(missing.text), 'unknown product id → non-retryable error', missing.text);
-
+const missing = await tool('get_product_details', { id: missingId });
+check(missing.isError === true && !/Please retry/.test(missing.text), `unknown product id ${missingId} → non-retryable error`, missing.text);
 const unknown = await tool('no_such_tool', {});
 check(unknown.rpcError?.code === -32602, 'unknown tool → JSON-RPC -32602');
 

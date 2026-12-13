@@ -42,11 +42,9 @@ const patterns = routePatterns(config, host);
 const expires = cfg.securityTxt ? Date.parse(cfg.securityTxt.expires) : null;
 
 console.log(`# ${cfg.brand} – ${patterns.length} routes on ${host} (zone ${zone})`);
-console.log('routes = [');
 for (const pattern of patterns) {
-  console.log(`  { pattern = "${pattern}", zone_name = "${zone}" },`);
+  console.log(`\n[[routes]]\npattern = "${pattern}"\nzone_name = "${zone}"`);
 }
-console.log(']');
 if (expires !== null && expires - Date.now() < 30 * 86400e3) {
   console.warn(`\nWarning: securityTxt.expires (${cfg.securityTxt.expires}) is less than 30 days away – move it forward.`);
 }

@@ -37,19 +37,54 @@ function serveStatic(request, body, contentType) {
   }
 }
 
+const SEARCH_TEXT_ARGS = ['query', 'sku', 'search', 'slug', 'category', 'id'];
+
+/**
+ * One JSON log line per tool call (Workers Logs / `wrangler tail`): tool, outcome, latency, filters used.
+ * Search texts are only logged with `analytics.logQueries: true`. No IP addresses, no headers.
+ */
+function makeLogger(cfg, sink) {
+  if (!cfg.analytics.log) {
+    return () => {};
+  }
+  return ({ args, ...event }) => {
+    const entry = { mcp_edge: 1, ...event };
+    if (args) {
+      entry.filters = Object.keys(args).filter((k) => !SEARCH_TEXT_ARGS.includes(k));
+      if (cfg.analytics.logQueries) {
+        for (const key of SEARCH_TEXT_ARGS) {
+          if (args[key] !== undefined) {
+            entry[key] = String(args[key]).slice(0, 100);
+          }
+        }
+      }
+    }
+    sink(JSON.stringify(entry));
+  };
+}
+
 function assemble(rawConfig, deps = {}) {
   const cfg = normalizeConfig(rawConfig);
   const fetchImpl = deps.fetch ?? ((...args) => fetch(...args));
   const cachesImpl = deps.caches !== undefined ? deps.caches : typeof caches === 'undefined' ? null : caches;
-  const api = createStoreApi({ siteUrl: cfg.siteUrl, userAgent: cfg.server.userAgent, fetch: fetchImpl, caches: cachesImpl, timeoutMs: deps.timeoutMs, maxBytes: deps.maxBytes });
+  const api = createStoreApi({
+    siteUrl: cfg.siteUrl,
+    userAgent: cfg.server.userAgent,
+    fetch: fetchImpl,
+    caches: cachesImpl,
+    timeoutMs: deps.timeoutMs,
+    maxBytes: deps.maxBytes,
+    restRoute: cfg.catalog.restRoute,
+  });
   const tools = buildTools(cfg, api);
   const docs = buildDocuments(cfg, tools);
-  return { cfg, fetchImpl, tools, docs, mcp: createMcpHandler(cfg, tools, docs.discoveryBody) };
+  const log = makeLogger(cfg, deps.log ?? ((line) => console.log(line)));
+  return { cfg, fetchImpl, tools, docs, mcp: createMcpHandler(cfg, tools, log) };
 }
 
 /**
  * @param {object} config  the store config (see store.config.example.mjs)
- * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes }
+ * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes, log }
  * @returns {{fetch(request: Request, env: object, ctx: ExecutionContext): Promise<Response>}}
  */
 export function createWorker(config, deps = {}) {

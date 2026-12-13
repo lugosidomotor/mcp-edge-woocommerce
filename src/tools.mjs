@@ -20,11 +20,23 @@ export const SEARCH_PER_PAGE_DEFAULT = 10;
 export const SEARCH_PAGE_MAX = 250;
 export const CATEGORIES_PER_PAGE_MAX = 50;
 export const CATEGORIES_PER_PAGE_DEFAULT = 25;
-const ORDERBY = ['date', 'price', 'popularity', 'title'];
+export const PRICE_MAX = 1_000_000_000;
 
 const SUMMARY_FIELDS = ['id', 'name', 'slug', 'sku', 'permalink', 'prices', 'on_sale', 'is_in_stock', 'is_purchasable', 'short_description', 'categories', 'images.0.src'];
 const DETAIL_FIELDS = [...SUMMARY_FIELDS, 'description', 'attributes', 'images.1.src', 'images.2.src', 'images.3.src', 'images.4.src'];
 const CATEGORY_FIELDS = ['id', 'name', 'slug', 'parent', 'count', 'permalink'];
+
+/** Every tool only reads public catalog data. */
+export const READ_ONLY = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+
+// ---------------------------------------------------------------------------------------------------------
+// Upstream response validation: a malformed answer must not look like "no products".
+// ---------------------------------------------------------------------------------------------------------
+const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isProduct = (p) => isRecord(p) && Number.isInteger(p.id);
+export const expectProductList = (d) => (!Array.isArray(d) ? 'expected a list of products' : d.every(isProduct) ? null : 'a product without a numeric id');
+export const expectProduct = (d) => (isProduct(d) ? null : 'expected a product object');
+export const expectCategoryList = (d) => (!Array.isArray(d) ? 'expected a list of categories' : d.every(isProduct) ? null : 'a category without a numeric id');
 
 export function stripHtml(html) {
   if (!html) {
@@ -52,18 +64,24 @@ function sanitizeSlug(value) {
 }
 
 export function parsePrices(prices, fallbackCurrency) {
-  if (!prices) {
+  if (!isRecord(prices)) {
     return { price: null, regular_price: null, sale_price: null, currency: fallbackCurrency };
   }
   const decimals = Number(prices.currency_minor_unit || 0);
-  const convert = (v) => (v !== undefined && v !== null && v !== '' ? Number((Number(v) / 10 ** decimals).toFixed(decimals)) : null);
+  const convert = (v) => {
+    if (v === undefined || v === null || v === '') {
+      return null;
+    }
+    const n = Number(v);
+    return Number.isFinite(n) ? Number((n / 10 ** decimals).toFixed(decimals)) : null;
+  };
   const out = {
     price: convert(prices.price),
     regular_price: convert(prices.regular_price),
     sale_price: convert(prices.sale_price),
     currency: prices.currency_code || fallbackCurrency,
   };
-  if (prices.price_range) {
+  if (isRecord(prices.price_range)) {
     out.price_range = { min: convert(prices.price_range.min_amount), max: convert(prices.price_range.max_amount) };
   }
   return out;
@@ -85,16 +103,16 @@ function formatSummary(p, cfg) {
   return {
     id: p.id,
     name: stripHtml(p.name),
-    slug: p.slug,
+    slug: typeof p.slug === 'string' ? p.slug : '',
     sku: p.sku || null,
-    url: p.permalink,
+    url: typeof p.permalink === 'string' ? p.permalink : null,
     ...prices,
     on_sale: Boolean(p.on_sale),
     in_stock: Boolean(p.is_in_stock),
     purchasable: isPurchasable(p, prices),
     short_description: stripHtml(p.short_description).slice(0, 320),
-    categories: (p.categories || []).map((c) => ({ id: c.id, name: stripHtml(c.name), slug: c.slug })),
-    image: p.images?.[0]?.src ?? null,
+    categories: (Array.isArray(p.categories) ? p.categories : []).filter(isProduct).map((c) => ({ id: c.id, name: stripHtml(c.name), slug: String(c.slug ?? '') })),
+    image: typeof p.images?.[0]?.src === 'string' ? p.images[0].src : null,
   };
 }
 
@@ -102,10 +120,79 @@ function formatFull(p, cfg) {
   return {
     ...formatSummary(p, cfg),
     description: stripHtml(p.description).slice(0, 2400),
-    attributes: (p.attributes || []).map((a) => ({ name: a.name, terms: (a.terms || []).map((t) => t.name) })),
-    images: (p.images || []).slice(0, 5).map((img) => img.src),
+    attributes: (Array.isArray(p.attributes) ? p.attributes : []).map((a) => ({ name: String(a?.name ?? ''), terms: (Array.isArray(a?.terms) ? a.terms : []).map((t) => String(t?.name ?? '')) })),
+    images: (Array.isArray(p.images) ? p.images : []).slice(0, 5).map((img) => img?.src).filter((src) => typeof src === 'string'),
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Output schemas (structuredContent, MCP 2025-06-18+). Nullable fields are declared as such.
+// ---------------------------------------------------------------------------------------------------------
+const NUM_OR_NULL = { type: ['number', 'null'] };
+const INT_OR_NULL = { type: ['integer', 'null'] };
+const PRODUCT_PROPERTIES = {
+  id: { type: 'integer' },
+  name: { type: 'string' },
+  slug: { type: 'string' },
+  sku: { type: ['string', 'null'] },
+  url: { type: ['string', 'null'] },
+  price: NUM_OR_NULL,
+  regular_price: NUM_OR_NULL,
+  sale_price: NUM_OR_NULL,
+  currency: { type: 'string' },
+  price_range: { type: 'object', properties: { min: NUM_OR_NULL, max: NUM_OR_NULL } },
+  on_sale: { type: 'boolean' },
+  in_stock: { type: 'boolean' },
+  purchasable: { type: 'boolean', description: 'Can be bought online (has a price, WooCommerce allows purchase).' },
+  short_description: { type: 'string' },
+  categories: { type: 'array', items: { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, slug: { type: 'string' } }, required: ['id', 'name', 'slug'] } },
+  image: { type: ['string', 'null'] },
+};
+const PRODUCT_REQUIRED = ['id', 'name', 'slug', 'sku', 'url', 'price', 'regular_price', 'sale_price', 'currency', 'on_sale', 'in_stock', 'purchasable', 'short_description', 'categories', 'image'];
+
+const SEARCH_OUTPUT = {
+  type: 'object',
+  properties: {
+    total_matches: { ...INT_OR_NULL, description: 'Matches counted by the store. Counted before the purchasable safety filter, so it can exceed what the pages return.' },
+    page: { type: 'integer' },
+    per_page: { type: 'integer' },
+    total_pages: { ...INT_OR_NULL, description: 'Pages counted by the store (same caveat as total_matches).' },
+    returned: { type: 'integer' },
+    excluded_unpurchasable: { type: 'integer', description: 'Products on this page dropped because they cannot be bought online.' },
+    note: { type: 'string' },
+    products: { type: 'array', items: { type: 'object', properties: PRODUCT_PROPERTIES, required: PRODUCT_REQUIRED } },
+  },
+  required: ['total_matches', 'page', 'per_page', 'total_pages', 'returned', 'products'],
+};
+const DETAIL_OUTPUT = {
+  type: 'object',
+  properties: {
+    ...PRODUCT_PROPERTIES,
+    description: { type: 'string' },
+    attributes: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, terms: { type: 'array', items: { type: 'string' } } }, required: ['name', 'terms'] } },
+    images: { type: 'array', items: { type: 'string' } },
+  },
+  required: [...PRODUCT_REQUIRED, 'description', 'attributes', 'images'],
+};
+const CATEGORIES_OUTPUT = {
+  type: 'object',
+  properties: {
+    count: { type: 'integer', description: 'Categories returned on this page.' },
+    page: { type: 'integer' },
+    per_page: { type: 'integer' },
+    total: { ...INT_OR_NULL, description: 'Non-empty categories matching the filters, counted by the store.' },
+    total_pages: INT_OR_NULL,
+    categories: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { id: { type: 'integer' }, name: { type: 'string' }, slug: { type: 'string' }, parent: { type: 'integer' }, count: { type: 'integer' }, url: { type: 'string' } },
+        required: ['id', 'name', 'slug', 'parent', 'count', 'url'],
+      },
+    },
+  },
+  required: ['count', 'page', 'per_page', 'total', 'total_pages', 'categories'],
+};
 
 const quoted = (list) => list.map((v) => `'${v}'`).join(', ');
 
@@ -116,17 +203,26 @@ export function buildTools(cfg, api) {
   const { brand } = cfg;
   const ex = cfg.examples;
   const money = cfg.currency.code;
-  const toMinorUnits = (amount) => Math.round(amount * 10 ** cfg.currency.minorUnit);
+  const orderby = cfg.catalog.orderby;
+  const toMinorUnits = (amount, name) => {
+    const units = Math.round(amount * 10 ** cfg.currency.minorUnit);
+    if (!Number.isSafeInteger(units)) {
+      throw new ToolError(`${name} is too large.`);
+    }
+    return units;
+  };
   const describe = (name, fallback) => cfg.tools[name]?.description ?? fallback;
   const tools = [];
 
   tools.push({
     name: 'search_products',
+    title: 'Search products',
     description: describe(
       'search_products',
       `Search the live ${brand} catalog (WooCommerce Store API). Returns product ID, name, price in ${money}, sale price, stock status, purchasability, short description, categories, image and URL.` +
         (cfg.catalog.hideUnpurchasable ? ' Products that cannot be bought online (no price, catalogue-only) are left out.' : ''),
     ),
+    annotations: { title: 'Search products', ...READ_ONLY },
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,16 +236,19 @@ export function buildTools(cfg, api) {
           maxLength: 120,
           description: `Optional WooCommerce category ID (number) or exact slug${ex.categorySlugs ? ` (e.g. ${quoted(ex.categorySlugs)})` : ''}.`,
         },
-        min_price: { type: 'number', minimum: 0, description: `Optional minimum price in ${money}.` },
-        max_price: { type: 'number', minimum: 0, description: `Optional maximum price in ${money}.` },
+        sku: { type: 'string', maxLength: 100, description: 'Optional exact SKU (several separated by commas).' },
+        min_price: { type: 'number', minimum: 0, maximum: PRICE_MAX, description: `Optional minimum price in ${money}.` },
+        max_price: { type: 'number', minimum: 0, maximum: PRICE_MAX, description: `Optional maximum price in ${money}.` },
         in_stock_only: { type: 'boolean', description: 'If true, only return in-stock products (default: false).' },
-        orderby: { type: 'string', enum: ORDERBY, description: 'Sort field (default: popularity).' },
+        on_sale: { type: 'boolean', description: 'If true, only products on sale; if false, only products not on sale.' },
+        orderby: { type: 'string', enum: orderby, description: `Sort field (default: ${orderby.includes('popularity') ? 'popularity' : orderby[0]}).` },
         order: { type: 'string', enum: ['asc', 'desc'], description: 'Sort direction (default: desc for popularity/date, asc for price/title).' },
         per_page: { type: 'integer', minimum: 1, maximum: SEARCH_PER_PAGE_MAX, description: `Number of products to return (1–${SEARCH_PER_PAGE_MAX}, default: ${SEARCH_PER_PAGE_DEFAULT}).` },
         page: { type: 'integer', minimum: 1, maximum: SEARCH_PAGE_MAX, description: 'Page number (default: 1).' },
       },
       additionalProperties: false,
     },
+    outputSchema: SEARCH_OUTPUT,
     async run(a, ctx) {
       if (a.min_price !== undefined && a.max_price !== undefined && a.min_price > a.max_price) {
         throw new ToolError(`min_price (${a.min_price}) must not be greater than max_price (${a.max_price}).`);
@@ -167,26 +266,35 @@ export function buildTools(cfg, api) {
         }
         params.set('category', category);
       }
+      if (a.sku) {
+        params.set('sku', a.sku);
+      }
       // The Store API takes prices in the currency's smallest unit. Asking for at least 1 unit leaves out
       // zero-price (catalogue-only) products upstream, so totals and pagination stay correct.
-      const minUnits = a.min_price !== undefined ? toMinorUnits(a.min_price) : 0;
+      const minUnits = a.min_price !== undefined ? toMinorUnits(a.min_price, 'min_price') : 0;
       const floor = cfg.catalog.hideUnpurchasable ? Math.max(1, minUnits) : minUnits;
       if (floor > 0) {
         params.set('min_price', String(floor));
       }
       if (a.max_price !== undefined) {
-        params.set('max_price', String(toMinorUnits(a.max_price)));
+        params.set('max_price', String(toMinorUnits(a.max_price, 'max_price')));
       }
       if (a.in_stock_only) {
         params.set('stock_status', 'instock');
       }
-      const orderby = a.orderby ?? 'popularity';
-      params.set('orderby', orderby);
-      params.set('order', a.order ?? (orderby === 'price' || orderby === 'title' ? 'asc' : 'desc'));
+      if (a.on_sale !== undefined) {
+        params.set('on_sale', String(a.on_sale));
+      }
+      const sort = a.orderby ?? (orderby.includes('popularity') ? 'popularity' : orderby[0]);
+      params.set('orderby', sort);
+      params.set('order', a.order ?? (sort === 'price' || sort === 'title' ? 'asc' : 'desc'));
+      // Same visibility as the storefront: searches show "search" products, browsing shows "catalog" ones.
+      // Without it the Store API also returns products whose catalog visibility is "hidden".
+      params.set('catalog_visibility', a.query ? 'search' : 'catalog');
       params.set('_fields', SUMMARY_FIELDS.join(','));
 
-      const { data, total, totalPages } = await api.get(`/products?${params}`, 60, ctx);
-      let products = (Array.isArray(data) ? data : []).map((p) => formatSummary(p, cfg));
+      const { data, total, totalPages } = await api.get(`/products?${params}`, 60, ctx, expectProductList);
+      let products = data.map((p) => formatSummary(p, cfg));
       const before = products.length;
       if (cfg.catalog.hideUnpurchasable) {
         products = products.filter((p) => p.purchasable);
@@ -204,7 +312,9 @@ export function buildTools(cfg, api) {
 
   tools.push({
     name: 'get_product_details',
+    title: 'Product details',
     description: describe('get_product_details', `Fetch full live details of a single ${brand} product by numeric WooCommerce product ID or URL slug. Give either id or slug (id wins if both are given).`),
+    annotations: { title: 'Product details', ...READ_ONLY },
     inputSchema: {
       type: 'object',
       properties: {
@@ -213,11 +323,12 @@ export function buildTools(cfg, api) {
       },
       additionalProperties: false,
     },
+    outputSchema: DETAIL_OUTPUT,
     async run(a, ctx) {
       const fields = `_fields=${DETAIL_FIELDS.join(',')}`;
       if (a.id !== undefined) {
         try {
-          const { data } = await api.get(`/products/${a.id}?${fields}`, 60, ctx);
+          const { data } = await api.get(`/products/${a.id}?${fields}`, 60, ctx, expectProduct);
           return formatFull(data, cfg);
         } catch (error) {
           if (error instanceof UpstreamError && error.status === 404) {
@@ -231,8 +342,8 @@ export function buildTools(cfg, api) {
         if (!slug) {
           throw new ToolError(`"${a.slug}" is not a valid product slug.`);
         }
-        const { data } = await api.get(`/products?slug=${encodeURIComponent(slug)}&per_page=1&${fields}`, 60, ctx);
-        if (!Array.isArray(data) || !data.length) {
+        const { data } = await api.get(`/products?slug=${encodeURIComponent(slug)}&per_page=1&${fields}`, 60, ctx, expectProductList);
+        if (!data.length) {
           throw new ToolError(`No product found with slug "${slug}".`);
         }
         return formatFull(data[0], cfg);
@@ -243,32 +354,48 @@ export function buildTools(cfg, api) {
 
   tools.push({
     name: 'list_categories',
-    description: describe('list_categories', `List active ${brand} ${cfg.catalog.description} categories with live product counts and URLs.`),
+    title: 'List categories',
+    description: describe(
+      'list_categories',
+      `List active ${brand} ${cfg.catalog.description} categories with live product counts and URLs. Without filters it lists the top-level categories; pass parent to go one level down, search to find a category by name at any level, and page to walk through long lists.`,
+    ),
+    annotations: { title: 'List categories', ...READ_ONLY },
     inputSchema: {
       type: 'object',
       properties: {
-        search: { type: 'string', maxLength: 80, description: `Optional category name filter${ex.categorySearch ? ` (e.g. ${quoted(ex.categorySearch)})` : ''}.` },
-        parent: { type: 'integer', minimum: 0, description: 'Optional parent category ID (0 = top level).' },
-        per_page: { type: 'integer', minimum: 1, maximum: CATEGORIES_PER_PAGE_MAX, description: `Max categories to return (1–${CATEGORIES_PER_PAGE_MAX}, default: ${CATEGORIES_PER_PAGE_DEFAULT}).` },
+        search: { type: 'string', maxLength: 80, description: `Optional category name filter, any level${ex.categorySearch ? ` (e.g. ${quoted(ex.categorySearch)})` : ''}.` },
+        parent: { type: 'integer', minimum: 0, description: 'Parent category ID; 0 = top level (the default when search is not given).' },
+        per_page: { type: 'integer', minimum: 1, maximum: CATEGORIES_PER_PAGE_MAX, description: `Categories per page (1–${CATEGORIES_PER_PAGE_MAX}, default: ${CATEGORIES_PER_PAGE_DEFAULT}).` },
+        page: { type: 'integer', minimum: 1, maximum: 100, description: 'Page number (default: 1).' },
       },
       additionalProperties: false,
     },
+    outputSchema: CATEGORIES_OUTPUT,
     async run(a, ctx) {
-      const params = new URLSearchParams({ per_page: String(a.per_page ?? CATEGORIES_PER_PAGE_DEFAULT), hide_empty: 'true' });
+      const perPage = a.per_page ?? CATEGORIES_PER_PAGE_DEFAULT;
+      const page = a.page ?? 1;
+      const params = new URLSearchParams({ per_page: String(perPage), page: String(page), hide_empty: 'true' });
       if (a.search) {
         params.set('search', a.search);
       }
-      if (a.parent !== undefined) {
-        params.set('parent', String(a.parent));
+      const parent = a.parent ?? (a.search ? undefined : 0);
+      if (parent !== undefined) {
+        params.set('parent', String(parent));
       }
       params.set('_fields', CATEGORY_FIELDS.join(','));
-      const { data } = await api.get(`/products/categories?${params}`, 600, ctx);
+      const { data, total, totalPages } = await api.get(`/products/categories?${params}`, 600, ctx, expectCategoryList);
       const hidden = new Set(cfg.catalog.excludeCategoryIds);
-      const categories = (Array.isArray(data) ? data : [])
+      const categories = data
         .filter((c) => c.count > 0 && !hidden.has(c.id))
-        .map((c) => ({ id: c.id, name: stripHtml(c.name), slug: c.slug, parent: c.parent, count: c.count, url: c.permalink || `${cfg.siteUrl}/product-category/${c.slug}/` }))
-        .sort((x, y) => y.count - x.count);
-      return { count: categories.length, categories };
+        .map((c) => ({
+          id: c.id,
+          name: stripHtml(c.name),
+          slug: String(c.slug ?? ''),
+          parent: Number.isInteger(c.parent) ? c.parent : 0,
+          count: Number.isInteger(c.count) ? c.count : 0,
+          url: typeof c.permalink === 'string' && c.permalink ? c.permalink : `${cfg.siteUrl}/product-category/${c.slug}/`,
+        }));
+      return { count: categories.length, page, per_page: perPage, total, total_pages: totalPages, categories };
     },
   });
 
@@ -277,7 +404,9 @@ export function buildTools(cfg, api) {
     const topics = Object.keys(cfg.storeInfo).filter((k) => k !== always);
     tools.push({
       name: 'get_store_info',
+      title: 'Store information',
       description: describe('get_store_info', `Get verified ${brand} store information${topics.length ? ` (${topics.join(', ')})` : ''}.`),
+      annotations: { title: 'Store information', ...READ_ONLY },
       inputSchema: {
         type: 'object',
         properties: {
@@ -285,6 +414,7 @@ export function buildTools(cfg, api) {
         },
         additionalProperties: false,
       },
+      outputSchema: { type: 'object', additionalProperties: true },
       async run(a) {
         const topic = a.topic ?? 'all';
         if (topic === 'all') {

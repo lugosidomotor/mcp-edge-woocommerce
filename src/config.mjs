@@ -7,6 +7,8 @@
  */
 import { VERSION } from './version.mjs';
 
+export const SORT_FIELDS = ['popularity', 'date', 'title', 'price'];
+
 export class ConfigError extends Error {
   constructor(errors) {
     super(`Invalid store config:\n  - ${errors.join('\n  - ')}`);
@@ -81,6 +83,13 @@ export function normalizeConfig(raw) {
   if (!Array.isArray(excludeCategoryIds) || excludeCategoryIds.some((id) => !Number.isInteger(id))) {
     errors.push('catalog.excludeCategoryIds must be an array of category IDs');
   }
+  const orderby = catalog.orderby ?? SORT_FIELDS;
+  if (!Array.isArray(orderby) || !orderby.length || orderby.some((o) => !SORT_FIELDS.includes(o))) {
+    errors.push(`catalog.orderby must be a non-empty subset of: ${SORT_FIELDS.join(', ')}`);
+  }
+  if (raw.ucp !== undefined) {
+    errors.push('ucp: the /.well-known/ucp manifest was removed in 3.1 – it advertised UCP catalog capabilities this server does not implement. Delete the ucp section.');
+  }
 
   if (raw.storeInfo !== undefined && (!isObject(raw.storeInfo) || !Object.keys(raw.storeInfo).length)) {
     errors.push('storeInfo must be a non-empty object of topics (or be left out to disable get_store_info)');
@@ -100,10 +109,6 @@ export function normalizeConfig(raw) {
       errors.push('securityTxt.expires must be an ISO 8601 date-time');
     }
   }
-  if (raw.ucp !== undefined && !(isObject(raw.ucp) && isObject(raw.ucp.merchant))) {
-    errors.push('ucp.merchant must be an object (or leave ucp out to disable /.well-known/ucp)');
-  }
-
   if (errors.length) {
     throw new ConfigError(errors);
   }
@@ -126,6 +131,8 @@ export function normalizeConfig(raw) {
       description: catalog.description ?? 'products',
       excludeCategoryIds,
       hideUnpurchasable: catalog.hideUnpurchasable !== false,
+      orderby,
+      restRoute: catalog.restRoute === true,
     },
     examples: isObject(raw.examples) ? raw.examples : {},
     tools: isObject(raw.tools) ? raw.tools : {},
@@ -133,8 +140,9 @@ export function normalizeConfig(raw) {
     storeInfoAlwaysInclude: raw.storeInfoAlwaysInclude ?? 'company',
     documents,
     securityTxt: raw.securityTxt ?? null,
-    ucp: raw.ucp ?? null,
-    agentCard: isObject(raw.agentCard) ? raw.agentCard : {},
+    // The A2A well-known path is only served on request: this card is a custom discovery document, not an A2A agent.
+    agentCard: isObject(raw.agentCard) && raw.agentCard.enabled === true ? raw.agentCard : null,
     discovery: isObject(raw.discovery) ? raw.discovery : {},
+    analytics: { log: raw.analytics?.log !== false, logQueries: raw.analytics?.logQueries === true },
   });
 }
