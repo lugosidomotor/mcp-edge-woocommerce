@@ -6,7 +6,7 @@
  *  - UpstreamError – the store failed; `retryable` tells whether trying again can help
  * The MCP layer turns both into `isError: true` results.
  */
-import { UpstreamError } from './store-api.mjs';
+import { unexpected, UpstreamError } from './store-api.mjs';
 
 export class ToolError extends Error {
   constructor(message) {
@@ -15,7 +15,7 @@ export class ToolError extends Error {
   }
 }
 
-export const SEARCH_PER_PAGE_MAX = 20;
+export const SEARCH_PER_PAGE_MAX = 10;
 export const SEARCH_PER_PAGE_DEFAULT = 10;
 export const SEARCH_PAGE_MAX = 250;
 export const CATEGORIES_PER_PAGE_MAX = 50;
@@ -64,16 +64,28 @@ function sanitizeSlug(value) {
 }
 
 export function parsePrices(prices, fallbackCurrency) {
-  if (!isRecord(prices)) {
+  if (prices === undefined || prices === null) {
     return { price: null, regular_price: null, sale_price: null, currency: fallbackCurrency };
   }
-  const decimals = Number(prices.currency_minor_unit || 0);
+  if (!isRecord(prices)) {
+    throw new Error('prices is not an object');
+  }
+  const decimals = prices.currency_minor_unit === undefined ? 0 : prices.currency_minor_unit;
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 4) {
+    throw new Error(`currency_minor_unit ${JSON.stringify(prices.currency_minor_unit)} is not 0–4`);
+  }
+  if (prices.currency_code !== undefined && !/^[A-Z]{3}$/.test(String(prices.currency_code))) {
+    throw new Error(`currency_code ${JSON.stringify(prices.currency_code)} is not an ISO 4217 code`);
+  }
   const convert = (v) => {
     if (v === undefined || v === null || v === '') {
       return null;
     }
-    const n = Number(v);
-    return Number.isFinite(n) ? Number((n / 10 ** decimals).toFixed(decimals)) : null;
+    const n = typeof v === 'number' ? v : /^-?\d+$/.test(String(v)) ? Number(v) : NaN;
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`price amount ${JSON.stringify(v)} is not an integer in minor units`);
+    }
+    return Number((n / 10 ** decimals).toFixed(decimals));
   };
   const out = {
     price: convert(prices.price),
@@ -99,6 +111,9 @@ export function isPurchasable(product, prices) {
 }
 
 function formatSummary(p, cfg) {
+  if (typeof p.name !== 'string') {
+    throw new Error(`product ${p.id} has no name`);
+  }
   const prices = parsePrices(p.prices, cfg.currency.code);
   return {
     id: p.id,
@@ -196,6 +211,15 @@ const CATEGORIES_OUTPUT = {
 
 const quoted = (list) => list.map((v) => `'${v}'`).join(', ');
 
+/** Validate, then normalize: what the transform returns is what gets cached. */
+const transform = (check, normalize) => (raw) => {
+  const problem = check(raw);
+  if (problem) {
+    throw unexpected(problem);
+  }
+  return normalize(raw);
+};
+
 /**
  * Builds the tool list for a normalized config. `api` is the Store API client.
  */
@@ -212,6 +236,22 @@ export function buildTools(cfg, api) {
     return units;
   };
   const describe = (name, fallback) => cfg.tools[name]?.description ?? fallback;
+  const hiddenCategories = new Set(cfg.catalog.excludeCategoryIds);
+  const summaries = transform(expectProductList, (list) => list.map((p) => formatSummary(p, cfg)));
+  const fullList = transform(expectProductList, (list) => list.map((p) => formatFull(p, cfg)));
+  const oneProduct = transform(expectProduct, (p) => formatFull(p, cfg));
+  const categoryList = transform(expectCategoryList, (list) =>
+    list
+      .filter((c) => c.count > 0 && !hiddenCategories.has(c.id))
+      .map((c) => ({
+        id: c.id,
+        name: stripHtml(c.name),
+        slug: String(c.slug ?? ''),
+        parent: Number.isInteger(c.parent) ? c.parent : 0,
+        count: Number.isInteger(c.count) ? c.count : 0,
+        url: typeof c.permalink === 'string' && c.permalink ? c.permalink : `${cfg.siteUrl}/product-category/${c.slug}/`,
+      })),
+  );
   const tools = [];
 
   tools.push({
@@ -249,7 +289,7 @@ export function buildTools(cfg, api) {
       additionalProperties: false,
     },
     outputSchema: SEARCH_OUTPUT,
-    async run(a, ctx) {
+    async run(a, ctx, trace) {
       if (a.min_price !== undefined && a.max_price !== undefined && a.min_price > a.max_price) {
         throw new ToolError(`min_price (${a.min_price}) must not be greater than max_price (${a.max_price}).`);
       }
@@ -293,8 +333,8 @@ export function buildTools(cfg, api) {
       params.set('catalog_visibility', a.query ? 'search' : 'catalog');
       params.set('_fields', SUMMARY_FIELDS.join(','));
 
-      const { data, total, totalPages } = await api.get(`/products?${params}`, 60, ctx, expectProductList);
-      let products = data.map((p) => formatSummary(p, cfg));
+      const { data, total, totalPages } = await api.get(`/products?${params}`, 60, ctx, summaries, trace);
+      let products = data;
       const before = products.length;
       if (cfg.catalog.hideUnpurchasable) {
         products = products.filter((p) => p.purchasable);
@@ -324,12 +364,12 @@ export function buildTools(cfg, api) {
       additionalProperties: false,
     },
     outputSchema: DETAIL_OUTPUT,
-    async run(a, ctx) {
+    async run(a, ctx, trace) {
       const fields = `_fields=${DETAIL_FIELDS.join(',')}`;
       if (a.id !== undefined) {
         try {
-          const { data } = await api.get(`/products/${a.id}?${fields}`, 60, ctx, expectProduct);
-          return formatFull(data, cfg);
+          const { data } = await api.get(`/products/${a.id}?${fields}`, 60, ctx, oneProduct, trace);
+          return data;
         } catch (error) {
           if (error instanceof UpstreamError && error.status === 404) {
             throw new ToolError(`No product found with id ${a.id}.`);
@@ -342,11 +382,11 @@ export function buildTools(cfg, api) {
         if (!slug) {
           throw new ToolError(`"${a.slug}" is not a valid product slug.`);
         }
-        const { data } = await api.get(`/products?slug=${encodeURIComponent(slug)}&per_page=1&${fields}`, 60, ctx, expectProductList);
+        const { data } = await api.get(`/products?slug=${encodeURIComponent(slug)}&per_page=1&${fields}`, 60, ctx, fullList, trace);
         if (!data.length) {
           throw new ToolError(`No product found with slug "${slug}".`);
         }
-        return formatFull(data[0], cfg);
+        return data[0];
       }
       throw new ToolError("Provide either a numeric 'id' or a product 'slug'.");
     },
@@ -371,7 +411,7 @@ export function buildTools(cfg, api) {
       additionalProperties: false,
     },
     outputSchema: CATEGORIES_OUTPUT,
-    async run(a, ctx) {
+    async run(a, ctx, trace) {
       const perPage = a.per_page ?? CATEGORIES_PER_PAGE_DEFAULT;
       const page = a.page ?? 1;
       const params = new URLSearchParams({ per_page: String(perPage), page: String(page), hide_empty: 'true' });
@@ -383,18 +423,7 @@ export function buildTools(cfg, api) {
         params.set('parent', String(parent));
       }
       params.set('_fields', CATEGORY_FIELDS.join(','));
-      const { data, total, totalPages } = await api.get(`/products/categories?${params}`, 600, ctx, expectCategoryList);
-      const hidden = new Set(cfg.catalog.excludeCategoryIds);
-      const categories = data
-        .filter((c) => c.count > 0 && !hidden.has(c.id))
-        .map((c) => ({
-          id: c.id,
-          name: stripHtml(c.name),
-          slug: String(c.slug ?? ''),
-          parent: Number.isInteger(c.parent) ? c.parent : 0,
-          count: Number.isInteger(c.count) ? c.count : 0,
-          url: typeof c.permalink === 'string' && c.permalink ? c.permalink : `${cfg.siteUrl}/product-category/${c.slug}/`,
-        }));
+      const { data: categories, total, totalPages } = await api.get(`/products/categories?${params}`, 600, ctx, categoryList, trace);
       return { count: categories.length, page, per_page: perPage, total, total_pages: totalPages, categories };
     },
   });

@@ -8,6 +8,9 @@
 import { VERSION } from './version.mjs';
 
 export const SORT_FIELDS = ['popularity', 'date', 'title', 'price'];
+// Price sorting is opt-in: on some stores an uncached price-sorted Store API query runs for a minute or
+// more, and aborting it at the edge does not stop it at the origin.
+export const DEFAULT_ORDERBY = ['popularity', 'date', 'title'];
 
 export class ConfigError extends Error {
   constructor(errors) {
@@ -83,7 +86,7 @@ export function normalizeConfig(raw) {
   if (!Array.isArray(excludeCategoryIds) || excludeCategoryIds.some((id) => !Number.isInteger(id))) {
     errors.push('catalog.excludeCategoryIds must be an array of category IDs');
   }
-  const orderby = catalog.orderby ?? SORT_FIELDS;
+  const orderby = catalog.orderby ?? DEFAULT_ORDERBY;
   if (!Array.isArray(orderby) || !orderby.length || orderby.some((o) => !SORT_FIELDS.includes(o))) {
     errors.push(`catalog.orderby must be a non-empty subset of: ${SORT_FIELDS.join(', ')}`);
   }

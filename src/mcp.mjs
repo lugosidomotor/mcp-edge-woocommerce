@@ -27,7 +27,7 @@ export const SUPPORTED_VERSIONS = [...MODERN_VERSIONS, ...LEGACY_VERSIONS];
 const ASSUMED_VERSION = '2025-03-26'; // when a legacy request has no MCP-Protocol-Version header
 const BATCH_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 export const MAX_BATCH = 10;
-export const MAX_BATCH_TOOL_CALLS = 5;
+export const MAX_BATCH_TOOL_CALLS = 1; // a batch must not multiply upstream load past the per-IP rate limit
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
 const TOOLS_TTL_MS = 3600_000;
 
@@ -115,8 +115,18 @@ export function createMcpHandler(cfg, tools, logEvent = () => {}) {
       return { error: { code: ERR.INVALID_PARAMS, message: `Unknown tool: ${name}` } };
     }
     const started = Date.now();
+    const trace = {};
     const finish = (result, outcome, extra = {}) => {
-      logEvent({ event: 'tool_call', tool: name, outcome, ms: Date.now() - started, protocol: version, ...extra });
+      logEvent({
+        event: 'tool_call',
+        tool: name,
+        outcome,
+        ms: Date.now() - started,
+        protocol: version,
+        ...(trace.cache ? { cache: trace.cache } : {}),
+        ...(trace.upstreamMs !== undefined ? { upstream_ms: trace.upstreamMs } : {}),
+        ...extra,
+      });
       return { result };
     };
     const checked = validateArgs(tool.inputSchema, params.arguments);
@@ -124,7 +134,7 @@ export function createMcpHandler(cfg, tools, logEvent = () => {}) {
       return finish(toolResult(`Invalid arguments for ${name}: ${checked.errors.join('; ')}.`, undefined, true, version, modern), 'invalid_arguments');
     }
     try {
-      const data = await tool.run(checked.value, ctx);
+      const data = await tool.run(checked.value, ctx, trace);
       return finish(toolResult(JSON.stringify(data), data, false, version, modern), 'ok', { args: checked.value, returned: data?.returned ?? data?.count });
     } catch (error) {
       if (error instanceof ToolError) {
@@ -254,6 +264,11 @@ export function createMcpHandler(cfg, tools, logEvent = () => {}) {
     const { id, method } = msg;
     if (Object.hasOwn(msg, 'params') && !isRecord(msg.params)) {
       return json(errorBody(id, ERR.INVALID_PARAMS, 'params must be an object.'), 200, origin);
+    }
+    // Per-request metadata is part of the 2026-07-28 protocol. The protocol version is enforced;
+    // clientCapabilities is not, because this server requires no client capability.
+    if (typeof metaVersion !== 'string') {
+      throw new HttpFailure(400, ERR.INVALID_PARAMS, `params._meta["${META_VERSION}"] is required in protocol version 2026-07-28.`, undefined, id);
     }
     const params = msg.params ?? {};
     const version = headerVersion;

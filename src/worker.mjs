@@ -75,6 +75,9 @@ function assemble(rawConfig, deps = {}) {
     timeoutMs: deps.timeoutMs,
     maxBytes: deps.maxBytes,
     restRoute: cfg.catalog.restRoute,
+    ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.breakerThreshold ? { breakerThreshold: deps.breakerThreshold } : {}),
+    ...(deps.breakerCooldownMs ? { breakerCooldownMs: deps.breakerCooldownMs } : {}),
   });
   const tools = buildTools(cfg, api);
   const docs = buildDocuments(cfg, tools);
@@ -84,7 +87,7 @@ function assemble(rawConfig, deps = {}) {
 
 /**
  * @param {object} config  the store config (see store.config.example.mjs)
- * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes, log }
+ * @param {object} [deps]  test seams: { fetch, caches, timeoutMs, maxBytes, log, now, breakerThreshold, breakerCooldownMs }
  * @returns {{fetch(request: Request, env: object, ctx: ExecutionContext): Promise<Response>}}
  */
 export function createWorker(config, deps = {}) {
