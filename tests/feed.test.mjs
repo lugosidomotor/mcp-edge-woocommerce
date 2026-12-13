@@ -115,8 +115,15 @@ test('readFeed never throws anything but FeedError on garbage (fuzz)', async () 
       text = text.slice(0, at) + ['<', '>', '</item>', '<![CDATA[', '<!--', '&', ''][rand(7)] + text.slice(at + rand(20));
     }
     try {
-      const r = await readFeed(chunks(text, 1 + rand(200)), (xml, prefix) => toOffer(parseItem(xml, prefix), HUF));
+      let items = 0;
+      const r = await readFeed(chunks(text, 1 + rand(200)), (xml, prefix) => {
+        items++;
+        const fields = parseItem(xml, prefix);
+        assert.ok((fields.id?.length ?? 0) <= 1, 'an item never carries two products');
+        toOffer(fields, HUF);
+      });
       assert.equal(typeof r.complete, 'boolean');
+      assert.ok(items <= (text.match(/<item[\s>]/g) ?? []).length);
     } catch (error) {
       assert.equal(error.name, 'FeedError', String(error));
     }

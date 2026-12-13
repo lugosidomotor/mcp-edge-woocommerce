@@ -14,17 +14,22 @@
  *
  * A snapshot is published atomically or not at all:
  *  - It is rejected (nothing changes, data_as_of stays) when the read is incomplete: a feed cut off before
- *    its end, more than 1 % invalid items (at least one is tolerated), a Store API crawl whose total changed, any failed request, or the
- *    8-minute budget. The feed's build is not recorded then, so the next run reads it again.
- *  - Changed rows go to staging tables first; one D1 batch (a transaction) then copies them into the live
- *    tables, removes deleted products, records price changes and sets data_as_of. Every statement of that
- *    batch checks that this run still holds the lease, so a run that lost its lease publishes nothing.
- *  - A product whose items are invalid in this read keeps its previous version.
+ *    its end or with an unclosed item, more than 1 % invalid items (at least one is tolerated), a Store API
+ *    crawl whose total changed, any failed request, or the 8-minute budget. The feed's build is not recorded
+ *    then, so the next run reads it again.
+ *  - Products are built one at a time; an unchanged product leaves only its ID behind, a changed one goes
+ *    straight to the staging tables. Memory therefore holds the compact offers and one write chunk, not the
+ *    whole catalog several times over.
+ *  - One D1 batch (a transaction) then copies the staged rows into the live tables, records price changes
+ *    and first appearances (computed in SQL), removes deleted products and sets data_as_of.
+ *  - Every write of a run – staging, publishing, bookkeeping – checks that the run still holds its lease, so
+ *    a run that lost it changes nothing.
+ *  - A product with an invalid item in this read keeps its whole previous version.
  *  - A catalog that shrinks by more than maxShrinkPercent is applied only when the next run sees the same
  *    set of products (count and checksum).
  * Requests never follow redirects, and the optional SYNC_KEY header is sent to the shop's own origin only.
  */
-import { buildRecords, categoryIndex, combineStock, FeedError, feedBuild, HEAD_BYTES, parseItem, readFeed, toOffer } from './feed.mjs';
+import { buildRecord, categoryIndex, combineStock, FeedError, feedBuild, groupOffers, HEAD_BYTES, parseItem, readFeed, toOffer } from './feed.mjs';
 import { CATEGORY_COLUMNS, DETAIL_COLUMNS, ensureSchema, fold, insertSql, PRODUCT_COLUMNS, VARIANT_COLUMNS } from './mirror.mjs';
 import { syncEmbeddings } from './semantic.mjs';
 import { numberHeader, readBoundedText, storeApiUrl } from './store-api.mjs';
@@ -40,7 +45,6 @@ export const MAX_INVALID_SHARE = 0.01;
 const LEASE_MS = 15 * 60_000;
 const MAX_PRODUCTS = 50_000;
 const CHUNK_BYTES = 400 * 1024;
-const STATEMENTS_PER_BATCH = 4;
 const HISTORY_DAYS = 180;
 const PRODUCT_FIELDS = [...DETAIL_FIELDS, 'is_on_backorder'].join(',');
 
@@ -71,30 +75,124 @@ function minor(value) {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-/** JSON arrays of at most CHUNK_BYTES each (one per statement). */
-function chunkJson(rows) {
-  const chunks = [];
-  let current = [];
-  let size = 2;
-  for (const row of rows) {
-    const text = JSON.stringify(row);
-    if (current.length && size + text.length + 1 > CHUNK_BYTES) {
-      chunks.push(`[${current.join(',')}]`);
-      current = [];
-      size = 2;
-    }
-    current.push(text);
-    size += text.length + 1;
-  }
-  if (current.length) {
-    chunks.push(`[${current.join(',')}]`);
-  }
-  return chunks;
-}
-
 const FENCE = "EXISTS (SELECT 1 FROM sync_meta WHERE key = 'lease' AND value = ?L)";
 const fenced = (sql, leaseIndex) => sql.replaceAll('?L', `?${leaseIndex}`);
 const STAGE_TABLES = ['stage_products', 'stage_details', 'stage_variants', 'stage_categories'];
+
+/**
+ * Buffers staged rows per table and writes them in chunks of at most CHUNK_BYTES, each write fenced by
+ * the lease (a run that lost its lease stages nothing).
+ */
+function createStager(db, lease) {
+  const pending = new Map();
+  async function flush(table) {
+    const entry = pending.get(table);
+    if (!entry?.parts.length) {
+      return;
+    }
+    const json = `[${entry.parts.join(',')}]`;
+    entry.parts = [];
+    entry.size = 2;
+    await db.batch([db.prepare(fenced(`${insertSql(table, entry.columns)} WHERE ${FENCE}`, 2)).bind(json, lease)]);
+  }
+  return {
+    async add(table, columns, json) {
+      let entry = pending.get(table);
+      if (!entry) {
+        entry = { columns, parts: [], size: 2 };
+        pending.set(table, entry);
+      }
+      if (entry.parts.length && entry.size + json.length + 1 > CHUNK_BYTES) {
+        await flush(table);
+      }
+      entry.parts.push(json);
+      entry.size += json.length + 1;
+    },
+    async flushAll() {
+      for (const table of pending.keys()) {
+        await flush(table);
+      }
+    },
+  };
+}
+
+/** The products row of a record (JSON without its hash) and its variant rows (JSON each). */
+async function serialize(r, model) {
+  const row = {
+    id: r.id,
+    slug: r.slug,
+    skus: JSON.stringify(r.skus),
+    offer_ids: JSON.stringify(r.offerIds),
+    base_text: r.baseText,
+    name_sort: r.nameSort,
+    category_ids: JSON.stringify(r.categoryIds),
+    google_category: r.googleCategory ?? null,
+    price_min: r.priceMin,
+    price_max: r.priceMax,
+    on_sale: r.onSale ? 1 : 0,
+    stock_status: r.stockStatus,
+    purchasable: r.purchasable ? 1 : 0,
+    in_catalog: r.inCatalog ? 1 : 0,
+    in_search: r.inSearch ? 1 : 0,
+    popularity_rank: r.popularityRank,
+    date_rank: r.dateRank,
+    embed_text: r.embedText,
+    embed_hash: await sha1(`${model}\n${r.embedText}`), // a new model re-embeds everything
+    summary: JSON.stringify(r.summary),
+  };
+  const variants = r.variants.map((v, position) =>
+    JSON.stringify({
+      product_id: r.id,
+      variant_id: v.id,
+      title: v.title,
+      text: v.text,
+      color: v.color,
+      size: v.size,
+      material: v.material,
+      attrs: JSON.stringify(v.attributes ?? {}),
+      price_min: v.priceMin,
+      price_max: v.priceMax,
+      regular: v.regularMinor ?? null,
+      on_sale: v.onSale ? 1 : 0,
+      stock_status: v.stockStatus,
+      sku: v.sku ?? null,
+      codes: JSON.stringify(v.codes ?? (v.sku ? [v.sku] : [])),
+      url: v.url ?? null,
+      image: v.image ?? null,
+      position,
+    }),
+  );
+  return { rowJson: JSON.stringify(row), detailJson: JSON.stringify(r.detail), variants };
+}
+
+/** Adds one record to the per-category counts (catalog-visible products, subcategories included). */
+function countRecord(counts, r, parentOf, hideUnpurchasable) {
+  if (!r.inCatalog || (hideUnpurchasable && !r.purchasable)) {
+    return;
+  }
+  const ancestors = new Set();
+  for (const id of r.categoryIds) {
+    for (let node = id; node && !ancestors.has(node); node = parentOf.get(node)) {
+      ancestors.add(node);
+    }
+  }
+  for (const id of ancestors) {
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+}
+
+/**
+ * Products per category, subcategories included, counting what browsing shows: catalog-visible products
+ * (purchasable ones only with hideUnpurchasable).
+ */
+export function countByCategory(records, categories, hideUnpurchasable) {
+  const parentOf = new Map(categories.map((c) => [c.id, c.parent]));
+  const counts = new Map();
+  for (const r of records) {
+    countRecord(counts, r, parentOf, hideUnpurchasable);
+  }
+  return counts;
+}
 
 /**
  * @param {object} o
@@ -233,7 +331,7 @@ export async function syncCatalog({
         if (r.offer) {
           offers.push(r.offer);
         } else {
-          invalid.push(r);
+          invalid.push({ invalid: r.invalid, group: r.group });
         }
       });
     } catch (error) {
@@ -260,20 +358,26 @@ export async function syncCatalog({
       categories = ((await db.prepare('SELECT item FROM categories').all()).results ?? []).map((r) => JSON.parse(r.item));
       warnings.push(`category tree not refreshed (${error.message}); the previous one is used`);
     }
-    const { records, unmatchedCategories, nextPriceChange } = buildRecords(offers, cfg, categoryIndex(categories));
-    const recordIds = new Set(records.map((r) => r.id));
-    const keepIds = [...new Set(invalid.map((r) => r.group).filter((g) => g !== null && !recordIds.has(g)))];
+    // A product with any invalid item keeps its whole previous version (no half-updated variant lists).
+    const badGroups = new Set(invalid.map((r) => r.group).filter((g) => g !== null));
     if (invalid.length) {
       warnings.push(`${invalid.length} invalid feed item(s) skipped (${reasons}); their products keep their previous version`);
     }
-    if (unmatchedCategories) {
-      warnings.push(`${unmatchedCategories} product(s) without a matching store category`);
-    }
+    const { groups, nextPriceChange } = groupOffers(offers);
+    offers.length = 0; // the groups hold the offers now; each is released once its product is built
+    const index = categoryIndex(categories);
     const buildTime = build ? Date.parse(build) : NaN;
     return {
-      records,
+      *records() {
+        for (const [id, list] of groups) {
+          groups.delete(id);
+          if (!badGroups.has(id)) {
+            yield buildRecord(id, list, cfg, index);
+          }
+        }
+      },
       categories,
-      keepIds,
+      keepIds: [...badGroups],
       dataAsOf: Number.isFinite(buildTime) && buildTime <= now() + 5 * 60_000 ? buildTime : now(),
       meta: {
         feed_build: build ?? '',
@@ -391,6 +495,7 @@ export async function syncCatalog({
             onSale: summary.on_sale,
             stockStatus: stock,
             sku: summary.sku,
+            codes: summary.sku ? [summary.sku] : [],
             url: summary.url,
             image: summary.image,
           },
@@ -404,7 +509,7 @@ export async function syncCatalog({
       throw new SyncError(`${invalidIds.length} of ${seen.size} products are malformed; nothing published`);
     }
     return {
-      records,
+      records: () => records,
       categories,
       keepIds: invalidIds,
       dataAsOf: now(),
@@ -415,7 +520,7 @@ export async function syncCatalog({
   }
 
   // -------------------------------------------------------------------------------------------------------
-  // Common: stage, guard, publish atomically
+  // Common: build one product at a time, stage the changed ones, publish atomically
   // -------------------------------------------------------------------------------------------------------
   try {
     await ensureSchema(db);
@@ -427,90 +532,56 @@ export async function syncCatalog({
     const snapshot = cfg.catalog.source === 'feed' ? await readFeedSource(meta) : await readStoreApiSource();
     if (snapshot.unchanged) {
       const embeddings = semantic ? await syncEmbeddings({ db, env, semantic, now, limit: semantic.perSync }) : undefined;
-      await db.batch([metaStatement(db, { checked_at: String(now()), last_attempt_at: String(now()), last_error: '', consecutive_failures: '0' })]);
+      await db.batch([metaStatement(db, { checked_at: String(now()), last_attempt_at: String(now()), last_error: '', consecutive_failures: '0' }, lease)]);
       return { ok: true, unchanged: true, source: cfg.catalog.source, requests: stats.requests, ms: now() - started, ...(embeddings ? { embeddings } : {}) };
     }
 
-    // Rows and one hash per product over everything it publishes (row, detail, variants).
-    const products = [];
-    const details = [];
-    const variantsById = new Map();
-    for (const r of snapshot.records) {
-      const row = {
-        id: r.id,
-        slug: r.slug,
-        skus: JSON.stringify(r.skus),
-        offer_ids: JSON.stringify(r.offerIds),
-        base_text: r.baseText,
-        name_sort: r.nameSort,
-        category_ids: JSON.stringify(r.categoryIds),
-        google_category: r.googleCategory ?? null,
-        price_min: r.priceMin,
-        price_max: r.priceMax,
-        on_sale: r.onSale ? 1 : 0,
-        stock_status: r.stockStatus,
-        purchasable: r.purchasable ? 1 : 0,
-        in_catalog: r.inCatalog ? 1 : 0,
-        in_search: r.inSearch ? 1 : 0,
-        popularity_rank: r.popularityRank,
-        date_rank: r.dateRank,
-        embed_text: r.embedText,
-        embed_hash: await sha1(r.embedText),
-        summary: JSON.stringify(r.summary),
-      };
-      const variants = r.variants.map((v, position) => ({
-        product_id: r.id,
-        variant_id: v.id,
-        title: v.title,
-        text: v.text,
-        color: v.color,
-        size: v.size,
-        material: v.material,
-        attrs: JSON.stringify(v.attributes ?? {}),
-        price_min: v.priceMin,
-        price_max: v.priceMax,
-        regular: v.regularMinor ?? null,
-        on_sale: v.onSale ? 1 : 0,
-        stock_status: v.stockStatus,
-        sku: v.sku ?? null,
-        url: v.url ?? null,
-        image: v.image ?? null,
-        position,
-      }));
-      const detail = JSON.stringify(r.detail);
-      row.hash = await sha1(JSON.stringify([row, detail, variants]));
-      products.push(row);
-      details.push({ id: r.id, detail });
-      variantsById.set(r.id, variants);
+    const previous = new Map(((await db.prepare('SELECT id, hash FROM products').all()).results ?? []).map((r) => [r.id, r.hash]));
+    const baseline = ((await db.prepare('SELECT COUNT(*) AS n FROM product_history').first('n')) ?? 0) === 0;
+    await db.batch(STAGE_TABLES.map((t) => db.prepare(fenced(`DELETE FROM ${t} WHERE ${FENCE}`, 1)).bind(lease)));
+    const stager = createStager(db, lease);
+    const parentOf = new Map(snapshot.categories.map((c) => [c.id, c.parent]));
+    const counts = new Map();
+    const present = new Set();
+    let changed = 0;
+    let unmatched = 0;
+    for (const r of snapshot.records()) {
+      present.add(r.id);
+      if (!r.categoryIds.length) {
+        unmatched++;
+      }
+      countRecord(counts, r, parentOf, cfg.catalog.hideUnpurchasable);
+      const { rowJson, detailJson, variants } = await serialize(r, cfg.semantic.model);
+      const hash = await sha1(`${rowJson}\u0001${detailJson}\u0001${variants.join(',')}`);
+      if (previous.get(r.id) === hash) {
+        continue; // unchanged: only its ID stays in memory
+      }
+      changed++;
+      await stager.add('stage_products', PRODUCT_COLUMNS, `${rowJson.slice(0, -1)},"hash":"${hash}"}`);
+      await stager.add('stage_details', DETAIL_COLUMNS, JSON.stringify({ id: r.id, detail: detailJson }));
+      for (const v of variants) {
+        await stager.add('stage_variants', VARIANT_COLUMNS, v);
+      }
     }
-    const categoryCounts = countByCategory(snapshot.records, snapshot.categories, cfg.catalog.hideUnpurchasable);
     const categories = snapshot.categories.map((item) => {
-      const counted = { ...item, count: categoryCounts.get(item.id) ?? 0 };
+      const counted = { ...item, count: counts.get(item.id) ?? 0 };
       return { id: item.id, parent: item.parent, slug: item.slug, name_sort: fold(item.name), search_text: fold(`${item.name} ${item.slug}`), count: counted.count, item: JSON.stringify(counted) };
     });
     const categoriesHash = await sha1(JSON.stringify(categories));
-
-    const previous = new Map(((await db.prepare('SELECT id, hash FROM products').all()).results ?? []).map((r) => [r.id, r.hash]));
-    const changed = products.filter((r) => previous.get(r.id) !== r.hash);
-    const changedIds = new Set(changed.map((r) => r.id));
-    const keepIds = new Set([...products.map((r) => r.id), ...snapshot.keepIds.filter((id) => previous.has(id))]);
-
-    // Price history: the changed products' variants, old price → new price.
-    const oldPrices = new Map(
-      ((await db.prepare('SELECT product_id, variant_id, price_min FROM product_variants WHERE product_id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify([...changedIds])).all()).results ?? []).map((r) => [`${r.product_id}:${r.variant_id}`, r.price_min]),
-    );
-    const priceChanges = [];
-    for (const id of changedIds) {
-      for (const v of variantsById.get(id)) {
-        const old = oldPrices.get(`${id}:${v.variant_id}`);
-        if (Number.isInteger(old) && Number.isInteger(v.price_min) && old !== v.price_min) {
-          priceChanges.push({ product_id: id, variant_id: v.variant_id, old_price: old, new_price: v.price_min, changed_at: snapshot.dataAsOf });
-        }
+    const categoriesChanged = meta.categories_hash !== categoriesHash;
+    if (categoriesChanged) {
+      for (const c of categories) {
+        await stager.add('stage_categories', CATEGORY_COLUMNS, JSON.stringify(c));
       }
     }
+    await stager.flushAll();
 
-    // Deletions: a large shrink waits for the next run to see the same set of products.
     const warnings = [...snapshot.warnings];
+    if (unmatched) {
+      warnings.push(`${unmatched} product(s) without a matching store category`);
+    }
+    // Deletions: a large shrink waits for the next run to see the same set of products.
+    const keepIds = new Set([...present, ...snapshot.keepIds.filter((id) => previous.has(id))]);
     let sweep = true;
     let pendingShrink = '';
     if (previous.size > 0 && keepIds.size < previous.size * (1 - cfg.catalog.mirror.maxShrinkPercent / 100)) {
@@ -525,25 +596,9 @@ export async function syncCatalog({
     }
     const removed = sweep ? [...previous.keys()].filter((id) => !keepIds.has(id)).length : 0;
     const productCount = sweep ? keepIds.size : new Set([...previous.keys(), ...keepIds]).size;
-    const categoriesChanged = meta.categories_hash !== categoriesHash;
 
-    // 1. Stage (invisible to readers).
-    await db.batch(STAGE_TABLES.map((t) => db.prepare(`DELETE FROM ${t}`)));
-    const changedVariants = changed.flatMap((r) => variantsById.get(r.id));
-    const changedDetails = details.filter((d) => changedIds.has(d.id));
-    const staging = [
-      ...chunkJson(changed).map((json) => db.prepare(insertSql('stage_products', PRODUCT_COLUMNS)).bind(json)),
-      ...chunkJson(changedDetails).map((json) => db.prepare(insertSql('stage_details', DETAIL_COLUMNS)).bind(json)),
-      ...chunkJson(changedVariants).map((json) => db.prepare(insertSql('stage_variants', VARIANT_COLUMNS)).bind(json)),
-      ...(categoriesChanged ? chunkJson(categories).map((json) => db.prepare(insertSql('stage_categories', CATEGORY_COLUMNS)).bind(json)) : []),
-    ];
-    for (let i = 0; i < staging.length; i += STATEMENTS_PER_BATCH) {
-      await db.batch(staging.slice(i, i + STATEMENTS_PER_BATCH));
-    }
-
-    // 2. Publish in one transaction, every statement fenced by the lease.
+    // Publish in one transaction, every statement fenced by the lease.
     const finishedAt = now();
-    const firstSeen = previous.size === 0 ? null : snapshot.dataAsOf; // the first snapshot is the baseline, not "new"
     const productUpdates = PRODUCT_COLUMNS.filter((c) => c !== 'id')
       .map((c) => `${c} = excluded.${c}`)
       .join(', ');
@@ -555,42 +610,31 @@ export async function syncCatalog({
       data_as_of: new Date(snapshot.dataAsOf).toISOString(),
       products: productCount,
       ...snapshot.info,
-      changed: changed.length,
+      changed,
       removed,
-      price_changes: priceChanges.length,
+      price_changes: 0,
       categories: categories.length,
       categories_changed: categoriesChanged,
       requests: stats.requests,
       ...(warnings.length ? { warnings } : {}),
     };
-    const meta2 = metaStatement(
-      db,
-      {
-        ...snapshot.meta,
-        data_as_of: String(snapshot.dataAsOf),
-        products: String(productCount),
-        categories_hash: categoriesHash,
-        pending_shrink: pendingShrink,
-        published_at: String(finishedAt),
-        checked_at: String(finishedAt),
-        last_attempt_at: String(finishedAt),
-        last_success_at: String(finishedAt),
-        last_error: '',
-        consecutive_failures: '0',
-        last_result: JSON.stringify(summary),
-      },
-      lease,
-    );
+    const history = db
+      .prepare(
+        fenced(
+          `INSERT INTO price_history (product_id, variant_id, old_price, new_price, changed_at) SELECT s.product_id, s.variant_id, v.price_min, s.price_min, ?2 FROM stage_variants AS s JOIN product_variants AS v ON v.product_id = s.product_id AND v.variant_id = s.variant_id WHERE v.price_min IS NOT NULL AND s.price_min IS NOT NULL AND v.price_min != s.price_min AND ${FENCE}`,
+          1,
+        ),
+      )
+      .bind(lease, snapshot.dataAsOf);
+    const metaWrite = (values) => metaStatement(db, values, lease);
     const publish = [
-      db.prepare(fenced(`INSERT INTO products (${PRODUCT_COLUMNS.join(', ')}, first_seen_at) SELECT ${PRODUCT_COLUMNS.join(', ')}, ?2 FROM stage_products WHERE ${FENCE} ON CONFLICT(id) DO UPDATE SET ${productUpdates}`, 1)).bind(lease, firstSeen),
+      history, // before the variants are replaced: old price vs new price, in SQL
+      db.prepare(fenced(`INSERT INTO products (${PRODUCT_COLUMNS.join(', ')}) SELECT ${PRODUCT_COLUMNS.join(', ')} FROM stage_products WHERE ${FENCE} ON CONFLICT(id) DO UPDATE SET ${productUpdates}`, 1)).bind(lease),
       db.prepare(fenced(`INSERT INTO product_details (id, detail) SELECT id, detail FROM stage_details WHERE ${FENCE} ON CONFLICT(id) DO UPDATE SET detail = excluded.detail`, 1)).bind(lease),
+      // First appearance; the products of the very first copy are the baseline (NULL), not "new".
+      db.prepare(fenced(`INSERT INTO product_history (product_id, first_seen_at) SELECT id, ?2 FROM stage_products WHERE ${FENCE} ON CONFLICT(product_id) DO NOTHING`, 1)).bind(lease, baseline ? null : snapshot.dataAsOf),
       db.prepare(fenced(`DELETE FROM product_variants WHERE product_id IN (SELECT id FROM stage_products) AND ${FENCE}`, 1)).bind(lease),
       db.prepare(fenced(`INSERT INTO product_variants (${variantList}) SELECT ${variantList} FROM stage_variants WHERE ${FENCE}`, 1)).bind(lease),
-      ...chunkJson(priceChanges).map((json) =>
-        db
-          .prepare(fenced(`INSERT INTO price_history (product_id, variant_id, old_price, new_price, changed_at) SELECT json_extract(value, '$.product_id'), json_extract(value, '$.variant_id'), json_extract(value, '$.old_price'), json_extract(value, '$.new_price'), json_extract(value, '$.changed_at') FROM json_each(?1) WHERE ${FENCE}`, 2))
-          .bind(json, lease),
-      ),
       db.prepare(fenced(`DELETE FROM price_history WHERE changed_at < ?1 AND ${FENCE}`, 2)).bind(finishedAt - HISTORY_DAYS * 86400e3, lease),
       ...(sweep
         ? [
@@ -605,22 +649,42 @@ export async function syncCatalog({
             db.prepare(fenced(`INSERT INTO categories (${CATEGORY_COLUMNS.join(', ')}) SELECT ${CATEGORY_COLUMNS.join(', ')} FROM stage_categories WHERE ${FENCE}`, 1)).bind(lease),
           ]
         : []),
-      meta2,
-      ...STAGE_TABLES.map((t) => db.prepare(fenced(`DELETE FROM ${t} WHERE ${FENCE}`, 1)).bind(lease)),
     ];
+    const metaIndex = publish.length;
+    publish.push(
+      metaWrite({
+        ...snapshot.meta,
+        data_as_of: String(snapshot.dataAsOf),
+        products: String(productCount),
+        categories_hash: categoriesHash,
+        pending_shrink: pendingShrink,
+        published_at: String(finishedAt),
+        checked_at: String(finishedAt),
+        last_attempt_at: String(finishedAt),
+        last_success_at: String(finishedAt),
+        last_error: '',
+        consecutive_failures: '0',
+      }),
+      ...STAGE_TABLES.map((t) => db.prepare(fenced(`DELETE FROM ${t} WHERE ${FENCE}`, 1)).bind(lease)),
+    );
     const results = await db.batch(publish);
-    if (!(results[publish.indexOf(meta2)]?.meta?.changes > 0)) {
+    if (!(results[metaIndex]?.meta?.changes > 0)) {
       throw new SyncError('the lease was lost before publishing; nothing published');
     }
+    summary.price_changes = results[0]?.meta?.changes ?? 0;
+    await db.batch([metaWrite({ last_result: JSON.stringify(summary) })]);
     const embeddings = semantic ? await syncEmbeddings({ db, env, semantic, now, limit: semantic.perSync }) : undefined;
     return { ...summary, ms: now() - started, ...(embeddings ? { embeddings } : {}) };
   } catch (error) {
     const message = error instanceof SyncError ? error.message : `internal error: ${String(error?.message ?? error).slice(0, 200)}`;
-    try {
-      const failures = Number((await readMeta(db)).consecutive_failures ?? 0) + 1;
-      await db.batch([metaStatement(db, { last_attempt_at: String(now()), last_error: message, consecutive_failures: String(failures) })]);
-    } catch {
-      // the database itself failed; the log line still reports it
+    if (leased) {
+      try {
+        // Fenced like every other write: a run that lost its lease does not overwrite the new owner's state.
+        const failures = Number((await readMeta(db)).consecutive_failures ?? 0) + 1;
+        await db.batch([metaStatement(db, { last_attempt_at: String(now()), last_error: message, consecutive_failures: String(failures) }, lease)]);
+      } catch {
+        // the database itself failed; the log line still reports it
+      }
     }
     return { ok: false, source: cfg.catalog.source, error: message, requests: stats.requests, ms: now() - started };
   } finally {
@@ -632,30 +696,6 @@ export async function syncCatalog({
         .catch(() => {});
     }
   }
-}
-
-/**
- * Products per category, subcategories included, counting what browsing shows: catalog-visible products
- * (purchasable ones only with hideUnpurchasable).
- */
-export function countByCategory(records, categories, hideUnpurchasable) {
-  const parent = new Map(categories.map((c) => [c.id, c.parent]));
-  const members = new Map();
-  for (const r of records) {
-    if (!r.inCatalog || (hideUnpurchasable && !r.purchasable)) {
-      continue;
-    }
-    const ancestors = new Set();
-    for (const id of r.categoryIds) {
-      for (let node = id; node && !ancestors.has(node); node = parent.get(node)) {
-        ancestors.add(node);
-      }
-    }
-    for (const id of ancestors) {
-      members.set(id, (members.get(id) ?? 0) + 1);
-    }
-  }
-  return members;
 }
 
 /** Upserts sync_meta values; with a lease, only while that lease is held (changes = 0 otherwise). */

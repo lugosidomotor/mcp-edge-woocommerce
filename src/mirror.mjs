@@ -10,8 +10,8 @@
  *
  * Matching:
  *  - Every product has at least one row in product_variants (a simple product has one, with its own ID).
- *    Keyword, price, stock and attribute filters are checked on ONE variant together: "blue sofa under
- *    160,000, in stock" matches only if one variant is blue, cheap enough and in stock.
+ *    Keyword, price, stock, sale, SKU and attribute filters are checked on ONE variant together: "blue sofa
+ *    on sale under 160,000, in stock" matches only if one variant is all of that.
  *  - Keywords: every word must occur in the product name / brand or in that variant's title, attributes or
  *    SKU / GTIN, case-, accent- and dash-insensitive. Without an explicit sort, products whose own name
  *    matches come first.
@@ -20,7 +20,7 @@
  */
 import { UpstreamError } from './store-api.mjs';
 
-export const SCHEMA_VERSION = '2';
+export const SCHEMA_VERSION = '3';
 
 const PRODUCT_DDL = `(
   id INTEGER PRIMARY KEY,
@@ -59,6 +59,7 @@ const VARIANT_DDL = `(
   on_sale INTEGER NOT NULL,
   stock_status TEXT NOT NULL,
   sku TEXT,
+  codes TEXT NOT NULL,
   url TEXT,
   image TEXT,
   position INTEGER NOT NULL,
@@ -75,13 +76,15 @@ const CATEGORY_DDL = `(
 )`;
 
 export const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS products ${PRODUCT_DDL},\n  first_seen_at INTEGER\n)`,
+  `CREATE TABLE IF NOT EXISTS products ${PRODUCT_DDL}\n)`,
   'CREATE INDEX IF NOT EXISTS products_slug ON products (slug)',
   'CREATE TABLE IF NOT EXISTS product_details (id INTEGER PRIMARY KEY, detail TEXT NOT NULL)',
   `CREATE TABLE IF NOT EXISTS product_variants ${VARIANT_DDL} WITHOUT ROWID`,
   'CREATE INDEX IF NOT EXISTS product_variants_id ON product_variants (variant_id)',
   `CREATE TABLE IF NOT EXISTS categories ${CATEGORY_DDL}`,
   'CREATE TABLE IF NOT EXISTS price_history (product_id INTEGER NOT NULL, variant_id INTEGER NOT NULL, old_price INTEGER NOT NULL, new_price INTEGER NOT NULL, changed_at INTEGER NOT NULL)',
+  // first_seen_at is NULL for the products of the very first copy (the baseline, not "new").
+  'CREATE TABLE IF NOT EXISTS product_history (product_id INTEGER PRIMARY KEY, first_seen_at INTEGER)',
   'CREATE INDEX IF NOT EXISTS price_history_at ON price_history (changed_at)',
   'CREATE TABLE IF NOT EXISTS embeddings (product_id INTEGER PRIMARY KEY, text_hash TEXT NOT NULL, embedded_at INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT)',
@@ -92,16 +95,23 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS stage_categories ${CATEGORY_DDL}`,
 ];
 
-const ALL_TABLES = ['products', 'product_details', 'product_variants', 'categories', 'price_history', 'embeddings', 'sync_meta', 'stage_products', 'stage_details', 'stage_variants', 'stage_categories'];
+// Derived from the store: dropped and rebuilt by the next sync when the schema changes.
+const DERIVED_TABLES = ['products', 'product_details', 'product_variants', 'categories', 'stage_products', 'stage_details', 'stage_variants', 'stage_categories'];
+// Accumulated over time (price history, first appearance, what the vector index holds, sync bookkeeping):
+// kept across schema versions and only ever changed additively.
+const KEPT_META_RESET = ['data_as_of', 'products', 'categories_hash', 'pending_shrink', 'feed_build', 'feed_etag', 'feed_last_modified', 'next_price_change_at'];
 
 export const PRODUCT_COLUMNS = ['id', 'slug', 'skus', 'offer_ids', 'base_text', 'name_sort', 'category_ids', 'google_category', 'price_min', 'price_max', 'on_sale', 'stock_status', 'purchasable', 'in_catalog', 'in_search', 'popularity_rank', 'date_rank', 'embed_text', 'embed_hash', 'summary', 'hash'];
-export const VARIANT_COLUMNS = ['product_id', 'variant_id', 'title', 'text', 'color', 'size', 'material', 'attrs', 'price_min', 'price_max', 'regular', 'on_sale', 'stock_status', 'sku', 'url', 'image', 'position'];
+export const VARIANT_COLUMNS = ['product_id', 'variant_id', 'title', 'text', 'color', 'size', 'material', 'attrs', 'price_min', 'price_max', 'regular', 'on_sale', 'stock_status', 'sku', 'codes', 'url', 'image', 'position'];
 export const DETAIL_COLUMNS = ['id', 'detail'];
 export const CATEGORY_COLUMNS = ['id', 'parent', 'slug', 'name_sort', 'search_text', 'count', 'item'];
 
 /**
- * Creates the tables; a copy written by another schema version is dropped first (it is derived data: the
- * next sync rebuilds it). Returns true when the schema was (re)created.
+ * Brings the database to SCHEMA_VERSION without losing history: derived tables are dropped and rebuilt by
+ * the next sync (the tools answer "not ready" until then), accumulated tables are kept and migrated
+ * additively. Returns true when anything changed.
+ *
+ * Versions: 1 = 4.0.0, 2 = 4.1.0 (first_seen_at on products), 3 = 4.1.1 (product_history, variant codes).
  */
 export async function ensureSchema(db) {
   let version = null;
@@ -113,7 +123,20 @@ export async function ensureSchema(db) {
   if (version === SCHEMA_VERSION) {
     return false;
   }
-  await db.batch([...ALL_TABLES.map((t) => db.prepare(`DROP TABLE IF EXISTS ${t}`)), ...SCHEMA.map((sql) => db.prepare(sql)), db.prepare("INSERT INTO sync_meta (key, value) VALUES ('schema_version', ?1)").bind(SCHEMA_VERSION)]);
+  const steps = [];
+  if (version === '2') {
+    // 4.1.0 kept first appearances on the products table: move them before that table is rebuilt.
+    steps.push(db.prepare('CREATE TABLE IF NOT EXISTS product_history (product_id INTEGER PRIMARY KEY, first_seen_at INTEGER)'));
+    steps.push(db.prepare('INSERT OR IGNORE INTO product_history (product_id, first_seen_at) SELECT id, first_seen_at FROM products'));
+  }
+  steps.push(...DERIVED_TABLES.map((t) => db.prepare(`DROP TABLE IF EXISTS ${t}`)));
+  if (version === '1') {
+    steps.push(db.prepare('DROP TABLE IF EXISTS sync_meta')); // 4.0.0 bookkeeping has other keys; nothing accumulated yet
+  }
+  steps.push(...SCHEMA.map((sql) => db.prepare(sql)));
+  steps.push(db.prepare(`DELETE FROM sync_meta WHERE key IN (${KEPT_META_RESET.map((k) => `'${k}'`).join(', ')})`));
+  steps.push(db.prepare("INSERT INTO sync_meta (key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(SCHEMA_VERSION));
+  await db.batch(steps);
   return true;
 }
 
@@ -170,7 +193,7 @@ const formatAge = (minutes) => (minutes < 120 ? `${Math.round(minutes)} minutes`
 
 /**
  * Compiles search filters into SQL over `products AS p`. Variant-level conditions (keywords, price, stock,
- * colour / size / material) go into ONE EXISTS over product_variants AS v.
+ * sale, SKU / GTIN, colour / size / material) go into ONE EXISTS over product_variants AS v.
  * @returns {{ cte: string, where: string, variantCond: string, params: any[] }}
  */
 export function compileFilter(f) {
@@ -197,12 +220,7 @@ export function compileFilter(f) {
   if (f.purchasableOnly) {
     where.push('p.purchasable = 1');
   }
-  if (f.skus) {
-    where.push(`EXISTS (SELECT 1 FROM json_each(p.skus) AS s WHERE s.value IN (SELECT value FROM json_each(${p(JSON.stringify(f.skus))})))`);
-  }
-  if (f.onSale !== undefined) {
-    where.push(`p.on_sale = ${p(f.onSale ? 1 : 0)}`);
-  }
+
   if (f.ids) {
     where.push(`p.id IN (SELECT value FROM json_each(${p(JSON.stringify(f.ids))}))`);
   }
@@ -225,6 +243,12 @@ export function compileFilter(f) {
   }
   if (f.inStockOnly) {
     v.push("v.stock_status = 'instock'");
+  }
+  if (f.onSale !== undefined) {
+    v.push(`v.on_sale = ${p(f.onSale ? 1 : 0)}`);
+  }
+  if (f.skus) {
+    v.push(`EXISTS (SELECT 1 FROM json_each(v.codes) AS c WHERE c.value IN (SELECT value FROM json_each(${p(JSON.stringify(f.skus))})))`);
   }
   for (const key of ['color', 'size', 'material']) {
     if (f[key]) {
@@ -503,7 +527,7 @@ export function createMirror(cfg, { now = () => Date.now() } = {}) {
     const [asOf, drops, rises, fresh] = await query(ctx, [
       history('<'),
       history('>'),
-      ['SELECT summary, first_seen_at FROM products WHERE first_seen_at >= ?1 AND in_catalog = 1 ORDER BY first_seen_at DESC, id DESC LIMIT ?2', [since, limit]],
+      ['SELECT p.summary, h.first_seen_at FROM products AS p JOIN product_history AS h ON h.product_id = p.id WHERE h.first_seen_at >= ?1 AND p.in_catalog = 1 ORDER BY h.first_seen_at DESC, p.id DESC LIMIT ?2', [since, limit]],
     ]);
     const shape = (rows) => {
       const seen = new Set();

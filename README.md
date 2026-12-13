@@ -180,16 +180,18 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
 
 ### Safety of the copy
 
-- **All or nothing.** Changed rows are written to staging tables first; one D1 transaction then publishes
-  them, removes deleted products, records price changes and sets `data_as_of`. A failure anywhere, including
-  inside that transaction, leaves the published copy exactly as it was.
-- **Incomplete reads are not published.** A feed cut off before `</rss>`, more than 1 % invalid items (one is
-  always tolerated), a Store API crawl whose total changed, any failed request or the 8-minute budget: the run
+- **All or nothing.** Products are built one at a time; a changed product goes straight to staging tables,
+  an unchanged one leaves only its ID behind. One D1 transaction then publishes the staged rows, records price
+  changes and first appearances (computed in SQL), removes deleted products and sets `data_as_of`. A failure
+  anywhere, including inside that transaction, leaves the published copy exactly as it was.
+- **Incomplete reads are not published.** A feed cut off before `</rss>`, an item not closed before the next
+  one starts (two products would merge), more than 1 % invalid items (one is always tolerated), a Store API crawl whose total changed, any failed request or the 8-minute budget: the run
   stops, `data_as_of` stays, and the feed's build is not recorded, so the next run reads it again.
-- **Lease and fencing.** One sync at a time (a lease in D1), and every statement of the publishing
-  transaction checks that this run still holds the lease: a run that lost it publishes nothing.
-- **Invalid items keep the old version.** A product whose items are invalid in this read (wrong currency,
-  unreadable price) keeps its previously published version instead of disappearing.
+- **Lease and fencing.** One sync at a time (a lease in D1), and every write of a run – staging, publishing,
+  failure bookkeeping – checks that it still holds the lease: a run that lost it changes nothing.
+- **Invalid items keep the old version.** A product with any invalid item in this read (wrong currency,
+  unreadable price) keeps its whole previously published version, not a variant list rebuilt from the valid
+  items.
 - **Shrink guard.** A catalog that shrinks by more than `maxShrinkPercent` (default 50 %) is applied only
   when the next run sees the same set of products (count and checksum).
 - **Changed rows only.** One hash per product over its row, details and variants; unchanged products are
@@ -198,10 +200,13 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
   sent to the shop's own origin only (not to a feed on another host).
 - **The category tree is optional.** If the store's PHP is busy, the feed is still synced with the
   previous tree.
-- **Streaming parse, bounded memory.** The feed is read item by item; what the copy keeps (about 15 KB per
-  offer including rows and their JSON) is held until publishing, so feeds up to 10,000 offers are accepted.
-- **Schema versions.** A copy written by another version of this Worker is dropped and rebuilt by the next
-  sync (it is derived data).
+- **Streaming parse, bounded memory.** The feed is read item by item and each offer is copied into its own
+  small strings (a substring would keep its whole read buffer alive); only the compact offers (about 5 KB
+  each) and one write chunk are in memory. Measured: 7,722 offers sync with the V8 heap capped at 96 MB;
+  feeds are limited to 6,000 offers to keep headroom.
+- **Schema versions without losing history.** Tables derived from the store are dropped and rebuilt by the
+  next sync when the schema changes; accumulated data – the price history, first appearances, the vector
+  index bookkeeping – is kept and only ever migrated additively.
 
 ### Feed requirements
 
@@ -261,7 +266,7 @@ Live mode (`catalog.source: 'live'`) offers the first, second, `list_categories`
 Answers from the catalog copy carry `data_as_of`. Matching:
 
 - **One variant satisfies every filter.** Each product has rows for its variants (a simple product has one).
-  Keywords, price range, stock and colour / size / material are checked on the same row: "blue sofa under
+  Keywords, price range, stock, sale, SKU / GTIN and colour / size / material are checked on the same row: "blue sofa under
   160,000, in stock" does not match a sofa whose blue variant costs 250,000 and whose cheap one is green and
   sold out.
 - **Keywords**: every word must occur in the product name / brand or in that variant's title, attributes or
@@ -320,7 +325,7 @@ sequenceDiagram
 
 | UCP | Served from the copy |
 | --- | --- |
-| `search_catalog` | `query`, `filters.categories` (a category name, slug or ID – subcategories included – or a Google product category ID), `filters.price` `{min, max}`; cursor pagination (`limit` 1–50) with `total_count` |
+| `search_catalog` | The first variant of each product is one that matches the search. `query`, `filters.categories` (a category name, slug or ID – subcategories included – or a Google product category ID), `filters.price` `{min, max}`; cursor pagination (`limit` 1–50) with `total_count` |
 | `lookup_catalog` | Up to 50 product IDs, variant IDs or handles; each returned variant says which input it answers (`inputs: [{ id, match: "exact" \| "featured" }]`); unknown inputs as `not_found` info messages |
 | `get_product` | One product by ID, variant ID or handle, with `selected` options relaxed in `preferences` order until a variant exists; every option value says whether it `exists` and is `available` for the current selection; a variant ID wins over `selected` |
 | Product | `id`, `handle`, `title`, `url`, `description.plain`, `price_range`, `list_price_range` (on sale), `categories` (merchant + Google taxonomy), `media`, `options` (Color / Size / Material), `variants` (`price`, `list_price`, `sku`, `url`, `availability.available`, `options`, `media`), `metadata` (`stock_status`, `data_as_of`) |
@@ -352,7 +357,10 @@ and a Vectorize index (`npm run routes` prints both; 1024 dimensions for the def
 - A query is embedded once; the 100 nearest products are then filtered in D1 with the usual filters
   (category, price, stock, colour…) and returned best match first.
 - D1 and Vectorize are separate stores: an `embeddings` table records what the index holds, and any
-  mismatch (a failed embedding call, a deleted product) is repaired by the next sync.
+  mismatch (a failed embedding call, a deleted product) is repaired by the next sync. Vectorize applies
+  upserts asynchronously: when the index reports fewer vectors than recorded on two runs in a row, the record
+  is cleared and the catalog is embedded again. The model name is part of the embedding hash, so changing
+  `model` re-embeds everything (an index with other dimensions is reported, not written to).
 - Cost follows the catalog's changes, not its size or the agent traffic: the first run embeds everything
   (about 1,600 short texts for the shop measured above), later runs only what changed, plus one short query
   embedding per meaning search.
@@ -548,8 +556,7 @@ from your own origin, which `allowedOrigins` admits; other origins are refused.
 
 - **CPU and memory.** A full sync parses the whole feed in one invocation: about 100–150 ms of CPU for 2,500
   offers, above the Workers Free plan's 10 ms limit. Use Workers Paid (default limit 30 s). The unchanged
-  check is a few milliseconds. Everything a snapshot publishes is held in memory until it is published
-  (about 15 KB per offer), so feeds are limited to 10,000 offers.
+  check is a few milliseconds. Feeds are limited to 6,000 offers (memory, see "Safety of the copy").
 - **Feed parser.** A streaming reader for product feeds (comments, CDATA and any prefix for the Google
   namespace are handled; it is fuzz-tested against garbage), not a general XML parser: a feed it cannot read
   completely is rejected, never half-published.
@@ -578,7 +585,8 @@ promise "live" prices.
 
 From 4.0 to 4.1: nothing to change in the config. The D1 schema changed (variant rows, price history,
 staging tables); the first 4.1 sync drops the 4.0 tables and rebuilds the copy, during which the tools answer
-"not ready yet" for one sync interval (or run `POST /mcp/sync`). Add the two UCP routes (`npm run routes`) to
+"not ready yet" for one sync interval (or run `POST /mcp/sync`). From 4.1.0 to 4.1.1 (schema 3) the derived
+tables are rebuilt the same way, while the price history and first appearances are kept. Add the two UCP routes (`npm run routes`) to
 serve UCP, and optionally `ADMIN_KEY` and the semantic bindings.
 
 ## Development
