@@ -139,7 +139,7 @@ ${body}
 
 /** Serves the feed (Range / ETag / redirect on demand) and the Store API categories. */
 export function feedServer({ xml, range = true, status = 200, categoriesStatus = 200 }) {
-  const state = { xml, range, status, categoriesStatus, etag: null, redirect: null, feedUrls: [FEED_URL], feedRequests: [], allRequests: [] };
+  const state = { xml, range, status, categoriesStatus, etag: null, redirect: null, feedUrls: [FEED_URL], feedRequests: [], allRequests: [], served: 0 };
   const store = mockStore({
     products: [],
     categories: CATEGORIES,
@@ -174,6 +174,7 @@ export function feedServer({ xml, range = true, status = 200, categoriesStatus =
           }
           controller.enqueue(bytes.slice(offset, offset + 97)); // tags split across reads
           offset += 97;
+          state.served += Math.min(97, bytes.length - offset + 97);
         },
       });
       return new Response(body, { status: 200, headers: { ...headers, 'Content-Type': 'application/xml' } });

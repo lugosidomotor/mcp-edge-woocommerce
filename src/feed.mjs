@@ -60,6 +60,56 @@ export function feedBuild(head) {
   return m ? m[2].trim() : null;
 }
 
+/**
+ * Reads the start of a whole-feed answer until its build time shows (at most about `maxBytes`). Returns the
+ * build and a stream that replays what was read, then the rest: a changed feed is still parsed from this one
+ * download, an unchanged one is cancelled after a few KB. A read error cancels the answer and propagates.
+ */
+export async function peekFeedBuild(stream, maxBytes = HEAD_BYTES) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const chunks = [];
+  let text = '';
+  let bytes = 0;
+  let build = null;
+  let ended = false;
+  try {
+    while (!build && bytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        ended = true;
+        break;
+      }
+      chunks.push(value);
+      bytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+      build = feedBuild(text);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  }
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (chunks.length) {
+        controller.enqueue(chunks.shift());
+        return;
+      }
+      const { done, value } = ended ? { done: true } : await reader.read();
+      if (done) {
+        controller.close();
+      } else {
+        controller.enqueue(value);
+      }
+    },
+    cancel(reason) {
+      chunks.length = 0;
+      return ended ? undefined : reader.cancel(reason);
+    },
+  });
+  return { build, body };
+}
+
 /** The prefix the document binds to the Google namespace ("g" by convention). */
 export function googlePrefix(head) {
   const m = new RegExp(`xmlns:([A-Za-z_][\\w.-]*)\\s*=\\s*["']${GOOGLE_NS.replace(/[.]/g, '\\.')}/?["']`).exec(String(head ?? ''));

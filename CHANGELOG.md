@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.1.2] – 2026-12-14
+
+### Fixed
+
+- **The change check works when the server ignores `Range`.** Some servers (seen with LiteSpeed while it
+  serves a brotli-compressed copy) answer the 8 KB range request with the whole feed, and send no ETag or
+  Last-Modified. The whole feed was then parsed just to find that nothing changed – on a real shop about half
+  of the half-hourly runs, 5–6 s and 0.6 s of CPU each. Now the first few KB of such an answer are read for
+  the build date; the same build cancels the download there, a new build is parsed from the same answer.
+
 ## [4.1.1] – 2026-12-14
 
 Fixes from a review of 4.1.0, and the memory use of a full sync cut by more than half.

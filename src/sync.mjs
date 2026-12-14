@@ -5,7 +5,8 @@
  *
  * Feed source (catalog.source 'feed', src/feed.mjs), every `syncMinutes`:
  *  1. one Range request for the first 8 KB of the feed (with the last ETag / Last-Modified): same build as
- *     the published one → done;
+ *     the published one → done; a server that ignores Range sends the whole feed, which is then cancelled
+ *     after its first few KB when the build is the same;
  *  2. otherwise the whole feed (a static file, typically gzip-compressed), parsed as it streams in;
  *  3. one light Store API request for the category tree (no products are rendered by PHP).
  * A sale that starts or ends (g:sale_price_effective_date) forces a re-read at that moment.
@@ -29,7 +30,7 @@
  *    set of products (count and checksum).
  * Requests never follow redirects, and the optional SYNC_KEY header is sent to the shop's own origin only.
  */
-import { buildRecord, categoryIndex, combineStock, FeedError, feedBuild, groupOffers, HEAD_BYTES, parseItem, readFeed, toOffer } from './feed.mjs';
+import { buildRecord, categoryIndex, combineStock, FeedError, feedBuild, groupOffers, HEAD_BYTES, parseItem, peekFeedBuild, readFeed, toOffer } from './feed.mjs';
 import { CATEGORY_COLUMNS, DETAIL_COLUMNS, ensureSchema, fold, insertSql, PRODUCT_COLUMNS, VARIANT_COLUMNS } from './mirror.mjs';
 import { syncEmbeddings } from './semantic.mjs';
 import { numberHeader, readBoundedText, storeApiUrl } from './store-api.mjs';
@@ -309,7 +310,17 @@ export async function syncCatalog({
           return { unchanged: true };
         }
       } else if (head.ok) {
-        resp = head; // no Range support: this is the whole feed
+        // Range ignored (some servers do so while they serve a compressed copy): this is the whole feed. Its
+        // first few KB decide; an unchanged build is not downloaded any further.
+        const peek = await peekFeedBuild(head.body).catch(() => null);
+        if (peek?.build && peek.build === meta.feed_build) {
+          await peek.body.cancel().catch(() => {});
+          return { unchanged: true };
+        }
+        if (peek) {
+          build = peek.build;
+          resp = new Response(peek.body, { status: head.status, statusText: head.statusText, headers: head.headers });
+        }
       } else {
         await head.body?.cancel().catch(() => {});
         throw new SyncError(`feed: the store answered HTTP ${head.status}`);

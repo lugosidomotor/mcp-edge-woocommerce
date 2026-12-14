@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { normalizeConfig } from '../src/config.mjs';
-import { categoryIndex, decodeEntities, feedBuild, googlePrefix, groupName, parseItem, parsePrice, readFeed, toOffer } from '../src/feed.mjs';
+import { categoryIndex, decodeEntities, feedBuild, googlePrefix, groupName, parseItem, parsePrice, peekFeedBuild, readFeed, toOffer } from '../src/feed.mjs';
 import { BUILD, CATEGORIES, FEED_URL, feedConfig, feedItems, feedXml, ids, item, MIN, setup, T0 } from './feed-fixtures.mjs';
 import { SITE } from './helpers.mjs';
 
@@ -211,11 +211,65 @@ test('the change check: an unchanged build costs one 8 KB request and no writes;
 
 test('a server without Range support: the first answer is the whole feed', async () => {
   const m = setup({ range: false });
-  await m.sync();
-  m.server.state.xml = feedXml({ build: 'Sun, 13 Dec 2026 11:00:00 +0000' });
+  const first = await m.sync();
+  m.server.state.xml = feedXml({ build: 'Sun, 13 Dec 2026 11:00:00 +0000', items: feedItems().map((x) => x.replace('12900 HUF', '11900 HUF')) });
   const result = await m.sync();
   assert.equal(result.ok, true);
   assert.equal(result.requests, 2, 'one feed download (not two) + the category tree');
+  assert.equal(result.products, first.products, 'the start read for the build check is parsed too');
+  assert.equal((await m.call('get_product_details', { id: 301 })).data.price, 11900);
+});
+
+test('a server that ignores Range: an unchanged build is recognised from the first KB and the rest is not downloaded', async () => {
+  const m = setup({ range: false });
+  await m.sync();
+  const size = new TextEncoder().encode(m.server.state.xml).length;
+  m.server.state.served = 0;
+  m.clock.now = T0 + 30 * MIN;
+  const again = await m.sync();
+  assert.deepEqual({ ok: again.ok, unchanged: again.unchanged, requests: again.requests }, { ok: true, unchanged: true, requests: 1 });
+  assert.ok(m.server.state.served < 1024 && m.server.state.served < size / 2, `served ${m.server.state.served} of ${size} bytes`);
+  assert.equal(m.server.state.feedRequests.at(-1).Range, 'bytes=0-8191', 'Range is still asked for');
+
+  m.server.state.range = true; // the same server honours Range on the next run
+  assert.equal((await m.sync()).unchanged, true);
+});
+
+test('peekFeedBuild: finds the build early, replays every byte, cancels the source', async () => {
+  const text = `<?xml version="1.0"?><rss><channel><title>Bútor – ő</title><lastBuildDate>${BUILD}</lastBuildDate>${'<item><g:id>1</g:id><title>Szék ű</title></item>'.repeat(200)}</channel></rss>`;
+  let pulled = 0;
+  let cancelled = false;
+  const bytes = new TextEncoder().encode(text);
+  const source = () =>
+    new ReadableStream({
+      pull(controller) {
+        if (pulled >= bytes.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(bytes.slice(pulled, pulled + 7)); // splits multibyte characters
+        pulled += 7;
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+  const peek = await peekFeedBuild(source());
+  assert.equal(peek.build, BUILD);
+  assert.ok(pulled < 200, `stopped after the build (${pulled} bytes)`);
+  assert.equal(await new Response(peek.body).text(), text, 'the replayed stream is the whole document');
+
+  pulled = 0;
+  const again = await peekFeedBuild(source());
+  await again.body.cancel();
+  assert.equal(cancelled, true);
+  assert.ok(pulled < 200);
+
+  const none = await peekFeedBuild(chunks('<rss><channel><item>no build here</item></channel></rss>', 5), 16);
+  assert.equal(none.build, null, 'gives up after maxBytes');
+  assert.equal(await new Response(none.body).text(), '<rss><channel><item>no build here</item></channel></rss>');
+  const failing = new ReadableStream({ pull() { throw new Error('reset'); } });
+  await assert.rejects(peekFeedBuild(failing), /reset/);
 });
 
 test('a cut-off feed publishes nothing: no rows, no data_as_of, no build recorded', async () => {
