@@ -113,9 +113,10 @@ sequenceDiagram
   W->>D: release the lease
 ```
 
-A server that ignores the `Range` header answers with the whole feed, which is then used directly (no
-second download). A feed without a build date is downloaded on every sync and compared row by row; nothing
-is written when nothing changed.
+A server that ignores the `Range` header – always, or only while it serves a compressed copy, as some
+LiteSpeed setups do – answers with the whole feed. Its first few KB are read for the build date: the same
+build cancels the download there, a new one is parsed from this answer (no second download). A feed without
+a build date is downloaded on every sync and compared row by row; nothing is written when nothing changed.
 
 Measured on a real shop (2,574 offers in a 10 MB feed, 0.7 MB gzip-compressed), against Cloudflare's local
 D1 engine: the unchanged check takes one 8 KB request and about 10 ms; a full sync parses the feed in about
@@ -222,8 +223,9 @@ rebuilt once or twice a day) is not served: agents get a retryable error instead
 - Optional and used: `g:sale_price`, `g:color`, `g:size`, `g:material` (variant filters and facets),
   `g:mpn`, `g:gtin` (search), `g:product_type` (category), `g:google_product_category` (UCP categories),
   `g:brand`, `g:additional_image_link`.
-- Recommended: a `<lastBuildDate>` (RSS) or `<updated>` (Atom) near the top of the file, and a web server
-  that honours `Range` (static files usually do). Without them the whole feed is downloaded on every sync.
+- Recommended: a `<lastBuildDate>` (RSS) or `<updated>` (Atom) near the top of the file. Without it the
+  whole feed is downloaded on every sync; with it an unchanged feed costs a few KB, whether or not the web
+  server honours `Range`.
 - The copy contains what the feed contains. A feed that leaves out out-of-stock products (common for
   advertising feeds) gives agents in-stock products only, and a product that sells out during the day stays
   "in stock" until the next feed build: agents see `data_as_of`, and the shop's checkout has the final word.
